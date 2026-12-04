@@ -45,6 +45,37 @@ the server starts the scene and sends an acceptance message. The GUI does not
 wait for that response. Time-based audio, fax, and light actions are executed
 by the Raspberry Pi; blank actions only reserve timeline duration.
 
+## Cues and triggers
+
+The GUI sends `load_cues` followed by the same binary asset frames as
+`play_scene`. Each cue contains its saved scene and either a complete trigger
+or `null`. The server validates every scene before accepting the upload.
+Testing one cue uses the same command with a single cue. Loading or testing
+cues replaces the current playback; playing a scene also replaces loaded cues.
+Triggers are armed one cue at a time, after the previous scene finishes.
+Triggerless cues start immediately once they reach the front of the queue.
+Assets are retained until playback completes or is replaced.
+
+Button triggers use BCM GPIO numbers and gpiozero's default pull-up wiring:
+connect the button between the selected GPIO and ground. Do not select RGB
+light pins. Fax and phone triggers need a dedicated Asterisk dialplan:
+
+1. Copy `asterisk-cues.conf` into `/etc/asterisk/asterisk-cues.conf`, add
+   `#include asterisk-cues.conf` to `/etc/asterisk/extensions_custom.conf`,
+   and reload the Asterisk dialplan.
+2. Set the fax endpoint's Asterisk context to `ants-cues`. This routes its
+   dialled numbers to the cue service instead of the legacy call handling.
+3. Ensure Asterisk has `res_fax`, a fax technology provider, and fax detection
+   support. The server exposes a FastAGI listener on localhost port 4573.
+   The endpoint must use PJSIP and match `ASTERISK_FAX_ENDPOINT_ID`.
+
+The dialplan answers the call and listens for fax CNG/T.38 for eight seconds.
+A detected fax triggers the fax cue immediately and is received into `/tmp`;
+otherwise the phone cue triggers after the listening period. Test these
+settings with the actual ATA and fax machine; a fax that starts signalling
+after the listening window will be classified as a phone call. This dialplan
+answers calls rather than routing them to an external telephone network.
+
 ## Recalculate fax time
 
 The GUI sends TIFF metadata and then the TIFF bytes:
@@ -70,7 +101,7 @@ endpoint. It sends `call_sent` when the endpoint becomes busy, followed by
   endpoint named `1000`. Override the endpoint ID with
   `ASTERISK_FAX_ENDPOINT_ID`; override the channel with `ASTERISK_FAX_CHANNEL`.
 - VLC (`cvlc` or `vlc`) is required for audio actions.
-- `gpiozero` is required for light actions. The default RGB LED pins are 17,
+- `gpiozero` is required for light actions and button triggers. The default RGB LED pins are 17,
   27, and 22; override them with `GPIO_RED_PIN`, `GPIO_GREEN_PIN`, and
   `GPIO_BLUE_PIN`.
 - Scene uploads are limited to 100 MiB total and 256 assets per scene; fax TIFF

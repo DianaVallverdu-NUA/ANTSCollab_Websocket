@@ -11,7 +11,9 @@ import uuid
 from pathlib import Path
 
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
+from cue_runner import CueRunner, handle_agi, validate_cues
 from scene_runner import FaxController, SceneRunner
 
 logging.basicConfig(level=logging.INFO)
@@ -33,6 +35,8 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 
 fax_controller = FaxController()
 scene_runner = SceneRunner(fax_controller)
+cue_runner = CueRunner(scene_runner)
+playback_lock = asyncio.Lock()
 
 
 def _request_id(value):
@@ -119,7 +123,9 @@ async def _handle_play_scene(websocket, message):
     try:
         assets = await _receive_scene_assets(websocket, request_dir, descriptors)
         runnable_scene = scene_runner.resolve_scene_assets(scene, assets)
-        await scene_runner.play(runnable_scene, request_dir)
+        async with playback_lock:
+            await cue_runner.stop()
+            await scene_runner.play(runnable_scene, request_dir)
     except Exception:
         shutil.rmtree(request_dir, ignore_errors=True)
         raise
@@ -128,6 +134,35 @@ async def _handle_play_scene(websocket, message):
         websocket,
         {"type": "play_scene", "requestId": request_id, "status": "accepted"},
     )
+
+
+async def _handle_load_cues(websocket, message):
+    request_id = _request_id(message.get("requestId"))
+    descriptors = _asset_descriptors(message.get("assets"))
+    request_dir = UPLOAD_DIR / request_id
+    try:
+        assets = await _receive_scene_assets(websocket, request_dir, descriptors)
+        cues = validate_cues(message.get("cues"), scene_runner, assets)
+
+        async def report(status, error):
+            try:
+                await _send_json(websocket, {
+                    "type": "cue_status",
+                    "requestId": request_id,
+                    "status": status,
+                    "error": error,
+                })
+            except ConnectionClosed:
+                LOGGER.warning("Cue status could not be delivered: GUI disconnected.")
+
+        async with playback_lock:
+            await cue_runner.start(cues, request_dir, report)
+    except Exception:
+        shutil.rmtree(request_dir, ignore_errors=True)
+        raise
+    await _send_json(websocket, {
+        "type": "load_cues", "requestId": request_id, "status": "accepted"
+    })
 
 
 async def _handle_recalculate_time(websocket, message):
@@ -206,6 +241,8 @@ async def handler(websocket):
             command = message.get("type")
             if command == "play_scene":
                 await _handle_play_scene(websocket, message)
+            elif command == "load_cues":
+                await _handle_load_cues(websocket, message)
             elif command == "recalculate_time":
                 await _handle_recalculate_time(websocket, message)
             else:
@@ -233,9 +270,18 @@ async def handler(websocket):
 
 async def main():
     try:
-        async with serve(handler, "", 8765, max_size=MAX_FILE_SIZE):
-            await asyncio.Future()
+        agi = await asyncio.start_server(
+            lambda reader, writer: handle_agi(
+                reader, writer, cue_runner, fax_controller.endpoint_id
+            ),
+            "127.0.0.1",
+            4573,
+        )
+        async with agi:
+            async with serve(handler, "", 8765, max_size=MAX_FILE_SIZE):
+                await asyncio.Future()
     finally:
+        await cue_runner.stop()
         await scene_runner.close()
 
 

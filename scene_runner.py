@@ -249,6 +249,15 @@ class SceneRunner:
     async def _run_scene(self, scene, asset_dir):
         action_tasks = set()
         fax_tasks = set()
+        action_errors = []
+
+        def action_finished(task):
+            action_tasks.discard(task)
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    action_errors.append(error)
+
         try:
             actions = [
                 action
@@ -262,9 +271,9 @@ class SceneRunner:
                 wait_seconds = start + action["startTime"] / 1000 - loop.time()
                 if wait_seconds > 0:
                     await asyncio.sleep(wait_seconds)
-                task = asyncio.create_task(self._run_action(action))
+                task = asyncio.create_task(self._run_action(action, asset_dir is None))
                 action_tasks.add(task)
-                task.add_done_callback(action_tasks.discard)
+                task.add_done_callback(action_finished)
                 if action["type"] == "call":
                     fax_tasks.add(task)
                     task.add_done_callback(fax_tasks.discard)
@@ -274,20 +283,25 @@ class SceneRunner:
             if remaining > 0:
                 await asyncio.sleep(remaining)
             if fax_tasks:
-                await asyncio.gather(*tuple(fax_tasks))
+                await asyncio.gather(*tuple(fax_tasks), return_exceptions=True)
+            if action_errors:
+                raise RuntimeError(f"Scene action failed: {action_errors[0]}")
         except asyncio.CancelledError:
             raise
         except Exception:
             LOGGER.exception("Scene playback failed.")
+            if asset_dir is None:
+                raise
         finally:
             for task in tuple(action_tasks):
                 task.cancel()
             if action_tasks:
                 await asyncio.gather(*action_tasks, return_exceptions=True)
             await self._turn_led_off()
-            shutil.rmtree(asset_dir, ignore_errors=True)
+            if asset_dir is not None:
+                shutil.rmtree(asset_dir, ignore_errors=True)
 
-    async def _run_action(self, action):
+    async def _run_action(self, action, propagate_errors=False):
         try:
             action_type = action["type"]
             if action_type == "call":
@@ -300,6 +314,8 @@ class SceneRunner:
             raise
         except Exception:
             LOGGER.exception("Could not run scene action %s.", action.get("id"))
+            if propagate_errors:
+                raise
 
     async def _play_audio(self, action):
         executable = shutil.which("cvlc") or shutil.which("vlc")
