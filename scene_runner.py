@@ -237,7 +237,7 @@ class SceneRunner:
 
     async def play(self, scene, asset_dir):
         await self.stop()
-        self._scene_task = asyncio.create_task(self._run_scene(scene, asset_dir))
+        self._scene_task = asyncio.create_task(self.run_scene(scene, asset_dir))
 
     async def stop(self):
         task = self._scene_task
@@ -246,7 +246,7 @@ class SceneRunner:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _run_scene(self, scene, asset_dir):
+    async def run_scene(self, scene, asset_dir, before_action=None):
         action_tasks = set()
         fax_tasks = set()
         action_errors = []
@@ -271,7 +271,9 @@ class SceneRunner:
                 wait_seconds = start + action["startTime"] / 1000 - loop.time()
                 if wait_seconds > 0:
                     await asyncio.sleep(wait_seconds)
-                task = asyncio.create_task(self._run_action(action, asset_dir is None))
+                if before_action is not None:
+                    await before_action(action)
+                task = asyncio.create_task(self.run_action(action, asset_dir is None))
                 action_tasks.add(task)
                 task.add_done_callback(action_finished)
                 if action["type"] == "call":
@@ -297,19 +299,20 @@ class SceneRunner:
                 task.cancel()
             if action_tasks:
                 await asyncio.gather(*action_tasks, return_exceptions=True)
-            await self._turn_led_off()
+            if self._led_task is None:
+                await self._turn_led_off()
             if asset_dir is not None:
                 shutil.rmtree(asset_dir, ignore_errors=True)
 
-    async def _run_action(self, action, propagate_errors=False):
+    async def run_action(self, action, propagate_errors=False, persistent=False):
         try:
             action_type = action["type"]
             if action_type == "call":
                 await self.fax_controller.send_fax(Path(action["file"]))
             elif action_type == "audio":
-                await self._play_audio(action)
+                await self._play_audio(action, persistent)
             elif action_type in ("led_strip", "led_strip_sequence"):
-                await self._play_light(action)
+                await self._play_light(action, persistent)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -317,13 +320,13 @@ class SceneRunner:
             if propagate_errors:
                 raise
 
-    async def _play_audio(self, action):
+    async def _play_audio(self, action, persistent=False):
         executable = shutil.which("cvlc") or shutil.which("vlc")
         if not executable:
             raise RuntimeError("VLC is not installed or available.")
 
         command = [executable, "--intf", "dummy", "--no-video", "--play-and-exit"]
-        if action.get("repeat") or action.get("loops"):
+        if persistent or action.get("repeat") or action.get("loops"):
             command.append("--loop")
         command.append(action["file"])
         process = await asyncio.create_subprocess_exec(
@@ -333,10 +336,13 @@ class SceneRunner:
         )
         finished_naturally = False
         try:
-            await asyncio.wait_for(
-                process.wait(),
-                timeout=max(0.1, action["durationMS"] / 1000),
-            )
+            if persistent:
+                await process.wait()
+            else:
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=max(0.1, action["durationMS"] / 1000),
+                )
             finished_naturally = True
         except asyncio.TimeoutError:
             pass
@@ -350,8 +356,10 @@ class SceneRunner:
                     await process.wait()
         if finished_naturally and process.returncode:
             raise RuntimeError("VLC could not play the scene audio asset.")
+        if finished_naturally and persistent:
+            raise RuntimeError("Background audio stopped unexpectedly.")
 
-    async def _play_light(self, action):
+    async def _play_light(self, action, persistent=False):
         current_task = asyncio.current_task()
         previous_task = self._led_task
         if previous_task and previous_task is not current_task and not previous_task.done():
@@ -366,13 +374,13 @@ class SceneRunner:
                     led.color = self._color(frame["colour"])
                     await asyncio.sleep(max(0, frame["duration"]) / 1000)
             else:
-                await self._pulse_led(led, action)
+                await self._pulse_led(led, action, persistent)
         finally:
             if self._led_task is current_task:
                 self._led_task = None
                 await self._turn_led_off()
 
-    async def _pulse_led(self, led, action):
+    async def _pulse_led(self, led, action, persistent=False):
         asset = json.loads(Path(action["file"]).read_text(encoding="utf-8"))
         if not isinstance(asset, dict) or asset.get("type") != "pulsing":
             raise ValueError("State light asset must contain pulsing light data.")
@@ -387,7 +395,10 @@ class SceneRunner:
             n=None,
             background=True,
         )
-        await asyncio.sleep(max(0, action["durationMS"]) / 1000)
+        if persistent:
+            await asyncio.Future()
+        else:
+            await asyncio.sleep(max(0, action["durationMS"]) / 1000)
 
     def _get_led(self):
         if self._led is None:

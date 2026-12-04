@@ -141,6 +141,11 @@ async def _handle_load_cues(websocket, message):
     descriptors = _asset_descriptors(message.get("assets"))
     request_dir = UPLOAD_DIR / request_id
     try:
+        test = message.get("test", False)
+        if not isinstance(test, bool):
+            raise ValueError("Invalid cue test mode.")
+        if test and (not isinstance(message.get("cues"), list) or len(message["cues"]) != 1):
+            raise ValueError("Cue tests must contain exactly one cue.")
         assets = await _receive_scene_assets(websocket, request_dir, descriptors)
         cues = validate_cues(message.get("cues"), scene_runner, assets)
 
@@ -156,7 +161,7 @@ async def _handle_load_cues(websocket, message):
                 LOGGER.warning("Cue status could not be delivered: GUI disconnected.")
 
         async with playback_lock:
-            await cue_runner.start(cues, request_dir, report)
+            await cue_runner.start(cues, request_dir, report, test)
     except Exception:
         shutil.rmtree(request_dir, ignore_errors=True)
         raise

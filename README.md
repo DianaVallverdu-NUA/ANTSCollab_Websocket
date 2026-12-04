@@ -49,12 +49,26 @@ by the Raspberry Pi; blank actions only reserve timeline duration.
 
 The GUI sends `load_cues` followed by the same binary asset frames as
 `play_scene`. Each cue contains its saved scene and either a complete trigger
-or `null`. The server validates every scene before accepting the upload.
-Testing one cue uses the same command with a single cue. Loading or testing
-cues replaces the current playback; playing a scene also replaces loaded cues.
-Triggers are armed one cue at a time, after the previous scene finishes.
-Triggerless cues start immediately once they reach the front of the queue.
-Assets are retained until playback completes or is replaced.
+or `null`, plus a `type` of `sequential` or `easter_egg` (omitted means
+sequential). The server validates every scene before accepting the upload.
+Testing one cue uses the same command with a single cue and `test: true`, and
+an Easter Egg test fires only once. Loading or testing cues replaces the
+current playback; playing a scene also replaces loaded cues.
+
+Sequential cues arm after earlier sequential cues finish their foreground
+actions. A triggerless sequential cue starts when it reaches the front.
+Easter Eggs need a trigger; after preceding sequential cues complete, they stay
+armed and each trigger queues another playback. Easter Eggs do not prevent
+later sequential cues from arming. Triggered scenes play serially: an Easter
+Egg waits for any playing scene, and later triggered scenes wait for it.
+Triggers received before a cue is armed are ignored.
+
+Background actions are state audio or lights. They do not extend a sequential
+cue's foreground duration. Those active at its end continue until a later
+sequential cue replaces that kind; a kind not specified remains unchanged.
+Backgrounds pause for Easter Eggs and restart afterwards. Loaded Easter Eggs
+and ongoing backgrounds remain active until playback is replaced or the
+server stops, so their uploaded assets are retained for that period.
 
 Button triggers use BCM GPIO numbers and gpiozero's default pull-up wiring:
 connect the button between the selected GPIO and ground. Do not select RGB

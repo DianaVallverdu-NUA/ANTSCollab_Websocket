@@ -8,22 +8,35 @@ from cue_runner import CueRunner, handle_agi, validate_cues
 from scene_runner import SceneRunner
 
 
-def cue(name, trigger=None):
-    return {"id": name, "label": name, "trigger": trigger, "scene": {"name": name, "tracks": []}}
+def cue(name, trigger=None, cue_type="sequential", scene=None):
+    return {
+        "id": name, "label": name, "type": cue_type, "trigger": trigger,
+        "scene": scene or {"name": name, "durationMS": 0, "tracks": []},
+    }
 
 
 class FakeSceneRunner:
     def __init__(self):
         self.started = []
+        self.scenes = []
         self.release = asyncio.Event()
+        self.background_events = []
 
     async def stop(self):
         pass
 
-    async def _run_scene(self, scene, asset_dir):
+    async def run_scene(self, scene, asset_dir, before_action=None):
         self.started.append(scene["name"])
+        self.scenes.append(scene)
         await self.release.wait()
         self.release.clear()
+
+    async def run_action(self, action, propagate_errors, persistent):
+        self.background_events.append(("start", action["id"]))
+        try:
+            await asyncio.Future()
+        finally:
+            self.background_events.append(("stop", action["id"]))
 
 
 class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +52,12 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def report(self, status, error):
         self.reports.append((status, error))
+
+    async def wait_for(self, predicate):
+        async def wait():
+            while not predicate():
+                await asyncio.sleep(0)
+        await asyncio.wait_for(wait(), 1)
 
     async def test_triggerless_cues_run_in_sequence_and_ignore_early_trigger(self):
         phone = {"type": "outgoing_phone_call", "value": "123"}
@@ -109,12 +128,115 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         with patch.dict(sys.modules, {"gpiozero": SimpleNamespace(Button=FakeButton)}):
             await self.runner.start([cue("button", {"type": "button", "value": "16"})], Path(self.temp.name), self.report)
-            button = self.runner._button
+            button = self.runner._buttons["16"]
             button.when_pressed()
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             self.assertEqual(self.scene_runner.started, ["button"])
             self.assertTrue(button.closed)
+
+    async def test_easter_eggs_stay_armed_repeat_and_queue_without_blocking(self):
+        trigger = {"type": "outgoing_phone_call", "value": "123"}
+        cues = [cue("first"), cue("egg", trigger, "easter_egg"), cue("last")]
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        await asyncio.sleep(0)
+        self.runner.notify("outgoing_phone_call", "123")
+        self.scene_runner.release.set()
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, ["first", "last"])
+        self.runner.notify("outgoing_phone_call", "123")
+        self.runner.notify("outgoing_phone_call", "123")
+        self.scene_runner.release.set()
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, ["first", "last", "egg"])
+        self.scene_runner.release.set()
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, ["first", "last", "egg", "egg"])
+        self.scene_runner.release.set()
+        await asyncio.sleep(0)
+        self.runner.notify("outgoing_phone_call", "123")
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, ["first", "last", "egg", "egg", "egg"])
+
+    async def test_testing_easter_egg_runs_once(self):
+        trigger = {"type": "outgoing_fax", "value": "123"}
+        await self.runner.start([cue("egg", trigger, "easter_egg")], Path(self.temp.name), self.report, True)
+        self.runner.notify("outgoing_fax", "123")
+        self.runner.notify("outgoing_fax", "123")
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, ["egg"])
+        self.scene_runner.release.set()
+        await self.runner._task
+        self.assertEqual(self.reports, [("completed", None)])
+
+    async def test_testing_sequential_cue_plays_full_scene_duration(self):
+        state = {"type": "audio", "kind": "state", "startTime": 0, "durationMS": 5000}
+        scene = {"name": "one", "durationMS": 5000, "tracks": [{"actions": [state]}]}
+        await self.runner.start([cue("one", scene=scene)], Path(self.temp.name), self.report, True)
+        await self.wait_for(lambda: bool(self.scene_runner.scenes))
+        self.assertEqual(self.scene_runner.scenes[0]["durationMS"], 5000)
+        self.scene_runner.release.set()
+        await self.runner._task
+
+    async def test_scene_failure_is_reported_and_cleans_up(self):
+        async def fail(scene, asset_dir, before_action=None):
+            raise RuntimeError("device unavailable")
+        self.scene_runner.run_scene = fail
+        await self.runner.start([cue("one")], Path(self.temp.name), self.report)
+        with self.assertLogs("cue_runner", level="ERROR"):
+            await self.runner._task
+        self.assertEqual(self.reports, [("error", "device unavailable")])
+        self.assertFalse(Path(self.temp.name).exists())
+
+    async def test_easter_egg_and_sequential_share_button_without_duplicate_gpio(self):
+        class FakeButton:
+            def __init__(self, pin, bounce_time):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        import sys
+        from types import SimpleNamespace
+        trigger = {"type": "button", "value": "16"}
+        with patch.dict(sys.modules, {"gpiozero": SimpleNamespace(Button=FakeButton)}):
+            await self.runner.start(
+                [cue("egg", trigger, "easter_egg"), cue("next", trigger)],
+                Path(self.temp.name), self.report,
+            )
+            button = self.runner._buttons["16"]
+            button.when_pressed()
+            await self.wait_for(lambda: self.scene_runner.started == ["egg"])
+            self.assertFalse(button.closed)
+            self.scene_runner.release.set()
+            await self.wait_for(lambda: self.scene_runner.started == ["egg", "next"])
+            self.assertFalse(button.closed)
+
+    async def test_background_is_restored_after_egg_and_preserved_by_empty_scene(self):
+        trigger = {"type": "outgoing_phone_call", "value": "1"}
+        action = {"id": "bed", "type": "audio", "kind": "state", "startTime": 0, "durationMS": 1000}
+        scene = {"name": "first", "durationMS": 1000, "tracks": [{"actions": [action]}]}
+        await self.runner.start(
+            [cue("first", scene=scene), cue("egg", trigger, "easter_egg"), cue("last", trigger)],
+            Path(self.temp.name), self.report,
+        )
+        await asyncio.sleep(0)
+        self.scene_runner.release.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.background_events, [("start", "bed")])
+        self.runner.notify("outgoing_phone_call", "1")
+        await self.wait_for(lambda: ("stop", "bed") in self.scene_runner.background_events)
+        await self.wait_for(lambda: "egg" in self.scene_runner.started)
+        self.assertIn(("stop", "bed"), self.scene_runner.background_events)
+        self.assertEqual(self.scene_runner.started, ["first", "egg"])
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: "last" in self.scene_runner.started)
+        self.assertEqual(self.scene_runner.started, ["first", "egg", "last"])
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.background_events.count(("start", "bed")) >= 2)
+        self.assertEqual(self.scene_runner.background_events[-1], ("start", "bed"))
+        self.assertGreaterEqual(self.scene_runner.background_events.count(("start", "bed")), 2)
 
 
 class CueValidationTests(unittest.TestCase):
@@ -129,6 +251,22 @@ class CueValidationTests(unittest.TestCase):
         with patch.dict("os.environ", {"GPIO_RED_PIN": "17", "GPIO_GREEN_PIN": "27", "GPIO_BLUE_PIN": "22"}):
             with self.assertRaisesRegex(ValueError, "reserved"):
                 validate_cues([cue("bad", {"type": "button", "value": "17"})], scene_runner, {})
+
+    def test_easter_egg_requires_trigger(self):
+        with self.assertRaisesRegex(ValueError, "require a trigger"):
+            validate_cues([cue("egg", cue_type="easter_egg")], SceneRunner(None), {})
+
+    def test_background_does_not_extend_foreground_timeline(self):
+        scene = {"durationMS": 9000, "tracks": [
+            {"actions": [
+                {"type": "audio", "kind": "state", "startTime": 0, "durationMS": 9000},
+                {"type": "blank", "kind": "action", "startTime": 1000, "durationMS": 2000},
+            ]}
+        ]}
+        result = CueRunner._foreground_scene(scene)
+        self.assertEqual(result["durationMS"], 3000)
+        self.assertEqual(result["tracks"][0]["actions"][0]["durationMS"], 3000)
+        self.assertEqual(scene["durationMS"], 9000)
 
 
 if __name__ == "__main__":
