@@ -25,7 +25,7 @@ class FakeSceneRunner:
     async def stop(self):
         pass
 
-    async def run_scene(self, scene, asset_dir, before_action=None):
+    async def run_scene(self, scene, asset_dir, before_action=None, after_action=None):
         self.started.append(scene["name"])
         self.scenes.append(scene)
         await self.release.wait()
@@ -179,7 +179,7 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
         await self.runner._task
 
     async def test_scene_failure_is_reported_and_cleans_up(self):
-        async def fail(scene, asset_dir, before_action=None):
+        async def fail(scene, asset_dir, before_action=None, after_action=None):
             raise RuntimeError("device unavailable")
         self.scene_runner.run_scene = fail
         await self.runner.start([cue("one")], Path(self.temp.name), self.report)
@@ -212,31 +212,48 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: self.scene_runner.started == ["egg", "next"])
             self.assertFalse(button.closed)
 
-    async def test_background_is_restored_after_egg_and_preserved_by_empty_scene(self):
+    async def test_background_continues_through_easter_egg_and_ends_on_trigger(self):
         trigger = {"type": "outgoing_phone_call", "value": "1"}
-        action = {"id": "bed", "type": "audio", "kind": "state", "startTime": 0, "durationMS": 1000}
-        scene = {"name": "first", "durationMS": 1000, "tracks": [{"actions": [action]}]}
+        end = {"type": "outgoing_phone_call", "value": "2"}
+        background = cue("bed", cue_type="background")
+        background.update(backgroundSound="sound.wav", endTrigger=end)
         await self.runner.start(
-            [cue("first", scene=scene), cue("egg", trigger, "easter_egg"), cue("last", trigger)],
+            [background, cue("egg", trigger, "easter_egg"), cue("last", trigger)],
             Path(self.temp.name), self.report,
         )
-        await asyncio.sleep(0)
-        self.scene_runner.release.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await self.wait_for(lambda: bool(self.scene_runner.background_events))
         self.assertEqual(self.scene_runner.background_events, [("start", "bed")])
         self.runner.notify("outgoing_phone_call", "1")
-        await self.wait_for(lambda: ("stop", "bed") in self.scene_runner.background_events)
         await self.wait_for(lambda: "egg" in self.scene_runner.started)
-        self.assertIn(("stop", "bed"), self.scene_runner.background_events)
-        self.assertEqual(self.scene_runner.started, ["first", "egg"])
+        self.assertEqual(self.scene_runner.background_events, [("start", "bed")])
+        self.runner.notify("outgoing_phone_call", "2")
+        await self.wait_for(lambda: ("stop", "bed") in self.scene_runner.background_events)
         self.scene_runner.release.set()
         await self.wait_for(lambda: "last" in self.scene_runner.started)
-        self.assertEqual(self.scene_runner.started, ["first", "egg", "last"])
-        self.scene_runner.release.set()
-        await self.wait_for(lambda: self.scene_runner.background_events.count(("start", "bed")) >= 2)
-        self.assertEqual(self.scene_runner.background_events[-1], ("start", "bed"))
-        self.assertGreaterEqual(self.scene_runner.background_events.count(("start", "bed")), 2)
+        self.assertEqual(self.scene_runner.background_events.count(("start", "bed")), 1)
+
+    async def test_end_cue_stops_only_its_own_background(self):
+        first = cue("first", cue_type="background")
+        first.update(backgroundSound="first.wav", backgroundLight="light.json", endCueId="end")
+        second = cue("second", cue_type="background")
+        second.update(backgroundSound="second.wav")
+        end = cue("end")
+        await self.runner.start([first, second, end], Path(self.temp.name), self.report)
+        await self.wait_for(lambda: self.scene_runner.started == ["end"])
+        self.assertEqual([action["owner"] for action in self.runner._background], ["second"])
+
+    async def test_end_trigger_after_last_cue_cleans_uploads(self):
+        end = {"type": "outgoing_fax", "value": "987"}
+        background = cue("bed", cue_type="background")
+        background.update(backgroundSound="sound.wav", endTrigger=end)
+        await self.runner.start([background], Path(self.temp.name), self.report)
+        await self.wait_for(lambda: bool(self.scene_runner.background_events))
+        self.assertEqual(self.reports, [])
+        self.runner.notify("outgoing_fax", "987")
+        await asyncio.wait_for(self.runner._task, 1)
+        self.assertIn(("stop", "bed"), self.scene_runner.background_events)
+        self.assertEqual(self.reports, [("completed", None)])
+        self.assertFalse(Path(self.temp.name).exists())
 
 
 class CueValidationTests(unittest.TestCase):
@@ -256,17 +273,50 @@ class CueValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require a trigger"):
             validate_cues([cue("egg", cue_type="easter_egg")], SceneRunner(None), {})
 
-    def test_background_does_not_extend_foreground_timeline(self):
-        scene = {"durationMS": 9000, "tracks": [
-            {"actions": [
-                {"type": "audio", "kind": "state", "startTime": 0, "durationMS": 9000},
-                {"type": "blank", "kind": "action", "startTime": 1000, "durationMS": 2000},
-            ]}
-        ]}
-        result = CueRunner._foreground_scene(scene)
-        self.assertEqual(result["durationMS"], 3000)
-        self.assertEqual(result["tracks"][0]["actions"][0]["durationMS"], 3000)
-        self.assertEqual(scene["durationMS"], 9000)
+    def test_background_rejects_missing_asset(self):
+        background = cue("background", cue_type="background")
+        background["backgroundSound"] = "missing"
+        with self.assertRaisesRegex(ValueError, "missing asset"):
+            validate_cues([background], SceneRunner(None), {})
+
+class LightHandoffTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_light_resumes_after_scene_light_finishes(self):
+        events = []
+        runner = SceneRunner(None)
+
+        async def fake_light(action, persistent=False):
+            events.append(("start", action["id"]))
+            try:
+                if persistent:
+                    await asyncio.Future()
+                await asyncio.sleep(0.01)
+            finally:
+                events.append(("stop", action["id"]))
+
+        runner._play_light = fake_light
+        cue_runner = CueRunner(runner)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            background = cue("background", cue_type="background")
+            background["backgroundLight"] = "light.json"
+            scene = {"name": "scene", "durationMS": 30, "tracks": [{"actions": [{
+                "id": "scene-light", "type": "led_strip", "kind": "state",
+                "file": "light.json", "startTime": 10, "durationMS": 10,
+            }]}]}
+            reports = []
+            async def report(status, error):
+                reports.append((status, error))
+            await cue_runner.start([background, cue("scene", scene=scene)], Path(temp_dir), report)
+            try:
+                async def wait_for_resume():
+                    while events.count(("start", "background")) < 2:
+                        await asyncio.sleep(0.001)
+                await asyncio.wait_for(wait_for_resume(), 1)
+                self.assertEqual(events[:4], [
+                    ("start", "background"), ("stop", "background"),
+                    ("start", "scene-light"), ("stop", "scene-light"),
+                ])
+            finally:
+                await cue_runner.stop()
 
 
 if __name__ == "__main__":

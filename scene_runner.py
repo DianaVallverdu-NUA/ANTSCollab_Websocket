@@ -140,6 +140,10 @@ class SceneRunner:
         self._led_task = None
         self._led = None
 
+    @property
+    def light_active(self):
+        return self._led_task is not None
+
     @staticmethod
     def resolve_scene_assets(scene, assets):
         runnable_scene = json.loads(json.dumps(scene))
@@ -246,7 +250,7 @@ class SceneRunner:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def run_scene(self, scene, asset_dir, before_action=None):
+    async def run_scene(self, scene, asset_dir, before_action=None, after_action=None):
         action_tasks = set()
         fax_tasks = set()
         action_errors = []
@@ -257,6 +261,13 @@ class SceneRunner:
                 error = task.exception()
                 if error is not None:
                     action_errors.append(error)
+
+        async def run_scene_action(action):
+            try:
+                await self.run_action(action, asset_dir is None)
+            finally:
+                if after_action is not None:
+                    await after_action(action)
 
         try:
             actions = [
@@ -273,7 +284,7 @@ class SceneRunner:
                     await asyncio.sleep(wait_seconds)
                 if before_action is not None:
                     await before_action(action)
-                task = asyncio.create_task(self.run_action(action, asset_dir is None))
+                task = asyncio.create_task(run_scene_action(action))
                 action_tasks.add(task)
                 task.add_done_callback(action_finished)
                 if action["type"] == "call":

@@ -49,13 +49,14 @@ by the Raspberry Pi; blank actions only reserve timeline duration.
 
 The GUI sends `load_cues` followed by the same binary asset frames as
 `play_scene`. Each cue contains its saved scene and either a complete trigger
-or `null`, plus a `type` of `sequential` or `easter_egg` (omitted means
+or `null`, plus a `type` of `sequential`, `easter_egg`, or `background` (omitted means
 sequential). The server validates every scene before accepting the upload.
-Testing one cue uses the same command with a single cue and `test: true`, and
-an Easter Egg test fires only once. Loading or testing cues replaces the
+Testing a cue uses the same command with the selected cue and its descendants
+in depth-first order and `test: true`; Easter Egg tests fire only once.
+Loading or testing cues replaces the
 current playback; playing a scene also replaces loaded cues.
 
-Sequential cues arm after earlier sequential cues finish their foreground
+Sequential cues arm after earlier sequential cues finish their
 actions. A triggerless sequential cue starts when it reaches the front.
 Easter Eggs need a trigger; after preceding sequential cues complete, they stay
 armed and each trigger queues another playback. Easter Eggs do not prevent
@@ -63,12 +64,17 @@ later sequential cues from arming. Triggered scenes play serially: an Easter
 Egg waits for any playing scene, and later triggered scenes wait for it.
 Triggers received before a cue is armed are ignored.
 
-Background actions are state audio or lights. They do not extend a sequential
-cue's foreground duration. Those active at its end continue until a later
-sequential cue replaces that kind; a kind not specified remains unchanged.
-Backgrounds pause for Easter Eggs and restart afterwards. Loaded Easter Eggs
-and ongoing backgrounds remain active until playback is replaced or the
-server stops, so their uploaded assets are retained for that period.
+Background cues contain optional `backgroundSound` and `backgroundLight`
+asset IDs, optional `endTrigger`, and optional `endCueId`. They apply in cue
+order, independently of scenes, and immediately allow subsequent cues to arm.
+Each specified kind replaces only that kind; omitted kinds are unchanged.
+An end trigger, or the start of the named end cue, stops only assets still
+owned by that background cue. Scene audio can play over background audio;
+scene light temporarily takes over and background light resumes afterwards.
+State actions in a scene run for their scene duration and are not persistent
+backgrounds. Loaded Easter Eggs and ongoing backgrounds remain active until
+playback is replaced, ended, or the server stops, so their uploaded assets are
+retained for that period.
 
 Button triggers use BCM GPIO numbers and gpiozero's default pull-up wiring:
 connect the button between the selected GPIO and ground. Do not select RGB

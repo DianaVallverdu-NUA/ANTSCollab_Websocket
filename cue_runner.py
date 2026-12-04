@@ -1,7 +1,6 @@
 """Cue playback and trigger handling."""
 
 import asyncio
-import copy
 import importlib.util
 import logging
 import os
@@ -21,15 +20,19 @@ def validate_cues(cues, scene_runner, assets):
         int(os.environ.get("GPIO_BLUE_PIN", "22")),
     }
     for cue in cues:
-        if not isinstance(cue, dict) or not isinstance(cue.get("scene"), dict):
-            raise ValueError("Each cue must have a scene.")
+        if not isinstance(cue, dict):
+            raise ValueError("Invalid cue.")
         trigger = cue.get("trigger")
         cue_type = cue.get("type", "sequential")
-        if cue_type not in ("sequential", "easter_egg"):
+        if cue_type not in ("sequential", "easter_egg", "background"):
             raise ValueError("Invalid cue type.")
+        if cue_type != "background" and not isinstance(cue.get("scene"), dict):
+            raise ValueError("Each scene cue must have a scene.")
         if cue_type == "easter_egg" and trigger is None:
             raise ValueError("Easter Egg cues require a trigger.")
-        if trigger is not None:
+        for trigger in (trigger, cue.get("endTrigger")):
+            if trigger is None:
+                continue
             if not isinstance(trigger, dict):
                 raise ValueError("Invalid cue trigger.")
             kind, value = trigger.get("type"), trigger.get("value")
@@ -47,12 +50,22 @@ def validate_cues(cues, scene_runner, assets):
                     raise ValueError("Phone and fax trigger numbers must contain digits only.")
             else:
                 raise ValueError("Unsupported cue trigger.")
+        background = {}
+        for field in ("backgroundSound", "backgroundLight"):
+            asset_id = cue.get(field)
+            if asset_id is not None:
+                if not isinstance(asset_id, str) or asset_id not in assets or not assets[asset_id].is_file():
+                    raise ValueError("A background cue references a missing asset.")
+                background[field] = str(assets[asset_id])
         result.append({
             "id": cue.get("id"),
             "label": cue.get("label"),
             "type": cue_type,
-            "trigger": trigger,
-            "scene": scene_runner.resolve_scene_assets(cue["scene"], assets),
+            "trigger": cue.get("trigger"),
+            "endTrigger": cue.get("endTrigger"),
+            "endCueId": cue.get("endCueId"),
+            "scene": scene_runner.resolve_scene_assets(cue["scene"], assets) if cue_type != "background" else None,
+            **background,
         })
     return result
 
@@ -67,6 +80,8 @@ class CueRunner:
         self._test = False
         self._background = []
         self._background_tasks = {}
+        self._ending_tasks = set()
+        self._end_triggers = {}
         self._asset_dir = None
 
     def _sync_buttons(self):
@@ -74,6 +89,10 @@ class CueRunner:
             cue["trigger"]["value"] for cue in self._armed.values()
             if cue["trigger"]["type"] == "button"
         }
+        pins.update(
+            trigger["value"] for trigger in self._end_triggers.values()
+            if trigger["type"] == "button"
+        )
         for pin in set(self._buttons) - pins:
             self._buttons.pop(pin).close()
         if pins - self._buttons.keys():
@@ -88,6 +107,10 @@ class CueRunner:
                 )
 
     def notify(self, kind, value):
+        for owner, trigger in list(self._end_triggers.items()):
+            if trigger["type"] == kind and trigger["value"] == value:
+                self._end_background_now(owner)
+                self._queue.put_nowait(("ended", None, owner))
         for index, cue in list(self._armed.items()):
             trigger = cue["trigger"]
             if trigger["type"] == kind and trigger["value"] == value:
@@ -98,6 +121,7 @@ class CueRunner:
 
     def _disarm(self):
         self._armed.clear()
+        self._end_triggers.clear()
         for button in self._buttons.values():
             button.close()
         self._buttons.clear()
@@ -110,51 +134,10 @@ class CueRunner:
             else:
                 self._armed[index] = cue
             index += 1
-            if cue["type"] == "sequential":
+            if cue["type"] in ("sequential", "background"):
                 break
         self._sync_buttons()
         return index
-
-    @staticmethod
-    def _foreground_scene(scene):
-        runnable = copy.deepcopy(scene)
-        end = 0
-        for track in runnable["tracks"]:
-            for action in track["actions"]:
-                if action.get("kind") == "state":
-                    continue
-                duration = action["durationMS"]
-                if action["type"] == "call" and duration < 1000:
-                    duration = 60_000
-                if action["type"] == "led_strip_sequence":
-                    duration = max(duration, sum(frame["duration"] for frame in action["frames"]))
-                end = max(end, action["startTime"] + duration)
-        runnable["durationMS"] = end
-        for track in runnable["tracks"]:
-            track["actions"] = [
-                action for action in track["actions"]
-                if action.get("kind") != "state" or action["startTime"] <= end
-            ]
-            for action in track["actions"]:
-                if action.get("kind") == "state":
-                    action["durationMS"] = min(action["durationMS"], max(0, end - action["startTime"]))
-        return runnable
-
-    @staticmethod
-    def _last_background(scene, end):
-        audio = []
-        lights = []
-        for track in scene["tracks"]:
-            for action in track["actions"]:
-                if (action.get("kind") != "state" or action["durationMS"] <= 0
-                        or action["startTime"] > end
-                        or action["startTime"] + action["durationMS"] < end):
-                    continue
-                if action["type"] == "audio":
-                    audio.append(action)
-                elif action["type"] == "led_strip":
-                    lights.append(action)
-        return audio + ([max(lights, key=lambda a: a["startTime"])] if lights else [])
 
     def _start_background(self):
         for action in self._background:
@@ -166,6 +149,7 @@ class CueRunner:
 
     def _background_finished(self, task):
         self._background_tasks.pop(task, None)
+        self._ending_tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
             self._queue.put_nowait(("error", None, task.exception()))
 
@@ -185,6 +169,7 @@ class CueRunner:
         self._queue = asyncio.Queue()
         self._test = test
         self._background = []
+        self._end_triggers = {}
         try:
             next_index = self._advance(cues, 0)
         except Exception:
@@ -195,45 +180,50 @@ class CueRunner:
 
     async def _run(self, cues, asset_dir, report, next_index):
         try:
-            completed = False
             while True:
-                if next_index == len(cues) and not self._armed and self._queue.empty():
-                    if not completed:
-                        await report("completed", None)
-                        completed = True
-                    if not self._background_tasks:
-                        break
+                if (next_index == len(cues) and not self._armed
+                        and self._queue.empty() and not self._background_tasks):
+                    await report("completed", None)
+                    break
                 kind, _, cue = await self._queue.get()
                 if kind == "error":
                     raise RuntimeError(f"Background playback failed: {cue}")
-                if cue["type"] == "easter_egg":
-                    await self._stop_background()
-                    await self.scene_runner.run_scene(cue["scene"], None)
-                elif self._test:
-                    await self._stop_background()
-                    await self.scene_runner.run_scene(cue["scene"], None)
+                if kind == "ended":
+                    continue
+                for owner in {action["owner"] for action in self._background if action.get("endCueId") == cue["id"]}:
+                    await self._end_background(owner)
+                if cue["type"] == "background":
+                    for field, action_type in (("backgroundSound", "audio"), ("backgroundLight", "led_strip")):
+                        if field not in cue:
+                            continue
+                        await self._stop_background({action_type})
+                        self._background = [action for action in self._background if action["type"] != action_type]
+                        self._background.append({
+                            "id": cue["id"], "owner": cue["id"], "endCueId": cue.get("endCueId"),
+                            "type": action_type, "kind": "state", "file": cue[field],
+                            "startTime": 0, "durationMS": 1000,
+                        })
+                    active_owners = {action["owner"] for action in self._background}
+                    self._end_triggers = {
+                        owner: trigger for owner, trigger in self._end_triggers.items()
+                        if owner in active_owners
+                    }
+                    if cue.get("endTrigger") and any(action["owner"] == cue["id"] for action in self._background):
+                        self._end_triggers[cue["id"]] = cue["endTrigger"]
+                    self._sync_buttons()
+                    self._start_background()
                     next_index = self._advance(cues, next_index)
                 else:
-                    scene = self._foreground_scene(cue["scene"])
-                    actions = [action for track in scene["tracks"] for action in track["actions"]]
                     async def before_action(action):
-                        if action["type"] == "audio" and action.get("kind") == "state":
-                            await self._stop_background({"audio"})
-                        elif action["type"] in ("led_strip", "led_strip_sequence"):
+                        if action["type"] in ("led_strip", "led_strip_sequence"):
                             await self._stop_background({"led_strip"})
-
-                    await self.scene_runner.run_scene(scene, None, before_action)
-                    new_background = self._last_background(cue["scene"], scene["durationMS"])
-                    replaced = {
-                        action["type"] for action in actions
-                        if action.get("kind") == "state"
-                        and action["type"] in ("audio", "led_strip")
-                    }
-                    self._background = [
-                        action for action in self._background if action["type"] not in replaced
-                    ] + new_background
-                    next_index = self._advance(cues, next_index)
-                self._start_background()
+                    async def after_action(action):
+                        if action["type"] in ("led_strip", "led_strip_sequence") and not self.scene_runner.light_active:
+                            self._start_background()
+                    await self.scene_runner.run_scene(cue["scene"], None, before_action, after_action)
+                    self._start_background()
+                    if cue["type"] == "sequential":
+                        next_index = self._advance(cues, next_index)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -242,7 +232,25 @@ class CueRunner:
         finally:
             self._disarm()
             await self._stop_background()
+            if self._ending_tasks:
+                await asyncio.gather(*tuple(self._ending_tasks), return_exceptions=True)
             shutil.rmtree(asset_dir, ignore_errors=True)
+
+    async def _end_background(self, owner):
+        tasks = self._end_background_now(owner)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _end_background_now(self, owner):
+        tasks = [task for task, action in self._background_tasks.items() if action["owner"] == owner]
+        for task in tasks:
+            self._background_tasks.pop(task, None)
+            self._ending_tasks.add(task)
+            task.cancel()
+        self._background = [action for action in self._background if action["owner"] != owner]
+        self._end_triggers.pop(owner, None)
+        self._sync_buttons()
+        return tasks
 
     async def stop(self):
         task = self._task

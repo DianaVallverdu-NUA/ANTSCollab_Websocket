@@ -144,8 +144,6 @@ async def _handle_load_cues(websocket, message):
         test = message.get("test", False)
         if not isinstance(test, bool):
             raise ValueError("Invalid cue test mode.")
-        if test and (not isinstance(message.get("cues"), list) or len(message["cues"]) != 1):
-            raise ValueError("Cue tests must contain exactly one cue.")
         assets = await _receive_scene_assets(websocket, request_dir, descriptors)
         cues = validate_cues(message.get("cues"), scene_runner, assets)
 
