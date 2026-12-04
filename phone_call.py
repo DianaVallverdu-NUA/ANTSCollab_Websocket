@@ -11,6 +11,7 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 
 PHONE_DIGITS = frozenset("0123456789*#")
+INTERDIGIT_SECONDS = 3
 MENU_ATTEMPTS = 3
 MAX_STEPS = 50
 MAX_RECORD_SECONDS = 600
@@ -65,8 +66,8 @@ def resolve_phone_steps(steps, assets):
                 digit = option.get("digit") if isinstance(option, dict) else None
                 if (
                     not isinstance(digit, str)
-                    or len(digit) != 1
-                    or digit not in PHONE_DIGITS
+                    or not digit
+                    or any(c not in PHONE_DIGITS for c in digit)
                     or digit in digits
                 ):
                     raise ValueError("Keypad menu keys must be unique phone keys.")
@@ -150,6 +151,19 @@ class AgiChannel:
             raise CallEnded
 
 
+async def read_choice(channel, key, options):
+    """Collect further keys while they can still match an option."""
+    while True:
+        if key in options and not any(o != key and o.startswith(key) for o in options):
+            return key
+        if not any(o.startswith(key) for o in options):
+            return None
+        more = await channel.wait_digit(INTERDIGIT_SECONDS)
+        if more is None:
+            return key if key in options else None
+        key += more
+
+
 async def run_phone_script(channel, steps, directory=None, clock=time.time):
     """Run resolved steps over an AGI channel. Returns when the call is done."""
     directory = Path(directory) if directory else recordings_dir()
@@ -162,10 +176,13 @@ async def run_phone_script(channel, steps, directory=None, clock=time.time):
                 key = await channel.stream(step["prompt"], "".join(PHONE_DIGITS))
                 if key is None:
                     key = await channel.wait_digit(step["timeout"])
-                if key in step["options"]:
-                    await channel.stream(step["options"][key])
+                if key is None:
+                    continue
+                choice = await read_choice(channel, key, step["options"])
+                if choice is not None:
+                    await channel.stream(step["options"][choice])
                     break
-                if key is not None and step["invalid"]:
+                if step["invalid"]:
                     await channel.stream(step["invalid"])
         else:
             if step["prompt"]:

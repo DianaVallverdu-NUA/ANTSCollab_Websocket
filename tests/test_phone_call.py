@@ -159,5 +159,26 @@ class TriggerCallTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class MultiKeyTests(unittest.TestCase):
+    def test_read_choice_collects_multiple_keys(self):
+        from phone_call import read_choice
+
+        class Chan:
+            def __init__(self, keys):
+                self.keys = list(keys)
+
+            async def wait_digit(self, seconds):
+                return self.keys.pop(0) if self.keys else None
+
+        async def go():
+            options = {"1": 0, "12": 0, "3": 0}
+            self.assertEqual(await read_choice(Chan("2"), "1", options), "12")
+            self.assertEqual(await read_choice(Chan(""), "1", options), "1")
+            self.assertEqual(await read_choice(Chan(""), "3", options), "3")
+            self.assertIsNone(await read_choice(Chan(""), "9", options))
+
+        asyncio.run(go())
+
+
 if __name__ == "__main__":
     unittest.main()
