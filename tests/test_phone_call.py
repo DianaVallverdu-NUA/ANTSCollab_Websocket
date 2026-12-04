@@ -117,5 +117,41 @@ class ScriptTests(unittest.TestCase):
             asyncio.run(run_phone_script(Hangup([]), [{"type": "play", "file": "/p/a.wav"}]))
 
 
+class LiveCallTests(unittest.TestCase):
+    def test_outgoing_action_runs_on_held_call_and_release_ends_it(self):
+        from unittest import mock
+        from scene_runner import FaxController
+        from cue_runner import CueRunner
+
+        async def scenario():
+            controller = FaxController()
+            call = controller.hold_live_call(mock.Mock(), mock.Mock())
+            ran = []
+
+            async def fake_script(channel, steps):
+                ran.append((channel, steps))
+
+            with mock.patch("scene_runner.run_phone_script", fake_script):
+                await controller.place_phone_call([{"type": "play"}], "outgoing")
+            self.assertEqual(ran[0][0], call["channel"])
+            self.assertFalse(call["released"].done())
+            controller.release_live_call()
+            self.assertTrue(call["released"].done())
+            with self.assertRaises(RuntimeError):
+                await controller.place_phone_call([], "outgoing")
+
+            runner = CueRunner(mock.Mock())
+            action = {"type": "call", "sub_type": "phone", "direction": "outgoing"}
+            cue = {"trigger": {"type": "outgoing_phone_call", "value": "123"},
+                   "scene": {"tracks": [{"actions": [action]}]}}
+            runner._armed = {0: cue}
+            self.assertTrue(runner.expects_live_call("outgoing_phone_call", "123"))
+            self.assertFalse(runner.expects_live_call("outgoing_phone_call", "999"))
+            action["direction"] = "incoming"
+            self.assertFalse(runner.expects_live_call("outgoing_phone_call", "123"))
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,9 @@ A scene `call` action with `sub_type: "phone"` rings the handset and, once it is
 answered, runs its steps over FastAGI: play a sound, a keypad menu (the prompt
 repeats up to three times, a pressed key plays its response sound) and voice
 recording. This needs the `[ants-phone]` context from `asterisk-cues.conf`.
+A call with `direction: "outgoing"` instead runs on the call the audience
+dialled: the cue's trigger must be an outgoing phone call, and the dialplan call
+is kept open until the cue's scene ends instead of hanging up straight away.
 Sounds must be 8000Hz mono 16-bit `.wav` files (the GUI enforces this).
 Asterisk must be able to read the upload directory and write to the recordings
 directory, `/fax/recordings` (or `recordings` beside `serve.py`), which can be

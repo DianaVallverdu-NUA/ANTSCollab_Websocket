@@ -106,6 +106,29 @@ class CueRunner:
                     self.notify, "button", pin
                 )
 
+    def _release_live_call(self):
+        controller = getattr(self.scene_runner, "fax_controller", None)
+        if controller is not None:
+            controller.release_live_call()
+
+    def expects_live_call(self, kind, value):
+        """True when a matching cue has an outgoing phone action to run on this call."""
+        if kind != "outgoing_phone_call":
+            return False
+        return any(
+            cue["trigger"]["type"] == kind
+            and cue["trigger"]["value"] == value
+            and cue.get("scene")
+            and any(
+                action.get("type") == "call"
+                and action.get("sub_type") == "phone"
+                and action.get("direction") == "outgoing"
+                for track in cue["scene"]["tracks"]
+                for action in track["actions"]
+            )
+            for cue in self._armed.values()
+        )
+
     def notify(self, kind, value):
         for owner, trigger in list(self._end_triggers.items()):
             if trigger["type"] == kind and trigger["value"] == value:
@@ -220,7 +243,10 @@ class CueRunner:
                     async def after_action(action):
                         if action["type"] in ("led_strip", "led_strip_sequence") and not self.scene_runner.light_active:
                             self._start_background()
-                    await self.scene_runner.run_scene(cue["scene"], None, before_action, after_action)
+                    try:
+                        await self.scene_runner.run_scene(cue["scene"], None, before_action, after_action)
+                    finally:
+                        self._release_live_call()
                     self._start_background()
                     if cue["type"] == "sequential":
                         next_index = self._advance(cues, next_index)
@@ -259,6 +285,7 @@ class CueRunner:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._disarm()
+        self._release_live_call()
         if self._asset_dir is not None:
             shutil.rmtree(self._asset_dir, ignore_errors=True)
             self._asset_dir = None
@@ -289,7 +316,16 @@ async def handle_agi(reader, writer, cue_runner, endpoint):
             raise ValueError("Call did not originate from the fax endpoint.")
         if kind not in ("outgoing_fax", "outgoing_phone_call") or not re.fullmatch(r"[0-9]+", number):
             raise ValueError("Invalid AGI trigger.")
+        controller = cue_runner.scene_runner.fax_controller
+        call = (
+            controller.hold_live_call(reader, writer)
+            if cue_runner.expects_live_call(kind, number)
+            else None
+        )
         cue_runner.notify(kind, number)
+        if call is not None:
+            # the scene's outgoing phone actions use this call until it ends
+            await asyncio.wait_for(call["released"], timeout=3600)
     except (ValueError, UnicodeDecodeError, asyncio.TimeoutError):
         LOGGER.exception("Invalid cue AGI event.")
     finally:
