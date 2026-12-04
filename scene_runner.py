@@ -221,6 +221,7 @@ class SceneRunner:
                         if not isinstance(frame, dict):
                             raise ValueError("Light sequence frames must be objects.")
                         SceneRunner._color(frame.get("colour"))
+                        SceneRunner._brightness(frame.get("brightness"))
                         frame_duration = frame.get("duration")
                         if (
                             isinstance(frame_duration, bool)
@@ -382,7 +383,10 @@ class SceneRunner:
             led = self._get_led()
             if action["type"] == "led_strip_sequence":
                 for frame in action["frames"]:
-                    led.color = self._color(frame["colour"])
+                    scale = self._brightness(frame.get("brightness"))
+                    led.color = tuple(
+                        channel * scale for channel in self._color(frame["colour"])
+                    )
                     await asyncio.sleep(max(0, frame["duration"]) / 1000)
             else:
                 await self._pulse_led(led, action, persistent)
@@ -423,6 +427,19 @@ class SceneRunner:
                 blue=int(os.environ.get("GPIO_BLUE_PIN", "22")),
             )
         return self._led
+
+    @staticmethod
+    def _brightness(value):
+        # Percentage 0-100; missing means full brightness (older sequences)
+        if value is None:
+            return 1.0
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value <= 100
+        ):
+            raise ValueError("Light brightness must be between 0 and 100.")
+        return value / 100
 
     @staticmethod
     def _color(value):

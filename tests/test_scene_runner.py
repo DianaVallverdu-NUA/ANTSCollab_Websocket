@@ -142,6 +142,12 @@ class SceneRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between 0 and 255"):
             SceneRunner._color({"r": 256, "g": 0, "b": 0})
 
+    def test_brightness_defaults_to_full_and_validates_range(self):
+        self.assertEqual(SceneRunner._brightness(None), 1.0)
+        self.assertEqual(SceneRunner._brightness(25), 0.25)
+        with self.assertRaisesRegex(ValueError, "between 0 and 100"):
+            SceneRunner._brightness(101)
+
 
 if __name__ == "__main__":
     unittest.main()
