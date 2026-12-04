@@ -10,6 +10,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from phone_call import AgiChannel, CallEnded, resolve_phone_steps, run_phone_script
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -21,6 +23,50 @@ class FaxController:
             "ASTERISK_FAX_CHANNEL", f"PJSIP/{self.endpoint_id}"
         )
         self._call_lock = asyncio.Lock()
+        self._pending_phone = None
+
+    async def place_phone_call(self, steps):
+        """Ring the handset; when picked up, run the steps through AGI."""
+        async with self._call_lock:
+            if await self._endpoint_busy():
+                raise RuntimeError("The phone endpoint is already in use.")
+            started = asyncio.get_running_loop().create_future()
+            finished = asyncio.get_running_loop().create_future()
+            self._pending_phone = (steps, started, finished)
+            command = (
+                f"channel originate {self.channel} extension call@ants-phone"
+            )
+            process = await self._start_asterisk_command(command)
+            command_result = asyncio.create_task(process.communicate())
+            try:
+                await self._wait_for_endpoint_state(True, process, command_result, 30)
+                # Ringing counts as busy; wait for the audience to answer.
+                await asyncio.wait_for(started, timeout=60)
+                await finished
+            except asyncio.TimeoutError:
+                LOGGER.warning("The phone call was not answered.")
+            finally:
+                self._pending_phone = None
+                await self._finish_command(process, command_result)
+
+    async def handle_phone_agi(self, reader, writer):
+        pending = self._pending_phone
+        if pending is None:
+            raise ValueError("No phone call is waiting to run.")
+        steps, started, finished = pending
+        self._pending_phone = None
+        started.set_result(True)
+        try:
+            await run_phone_script(AgiChannel(reader, writer), steps)
+        except CallEnded:
+            LOGGER.info("The caller hung up.")
+        except BaseException as error:
+            if not finished.done() and not isinstance(error, asyncio.CancelledError):
+                finished.set_exception(error)
+            raise
+        finally:
+            if not finished.done():
+                finished.set_result(True)
 
     async def recalculate(self, fax_path, on_call_sent):
         async with self._call_lock:
@@ -178,8 +224,8 @@ class SceneRunner:
                     "blank",
                 }:
                     raise ValueError(f"Unsupported scene action: {action_type}.")
-                if action_type == "call" and action.get("sub_type") != "fax":
-                    raise ValueError("Only fax calls are supported in scene playback.")
+                if action_type == "call" and action.get("sub_type") not in ("fax", "phone"):
+                    raise ValueError("Only fax and phone calls are supported in scene playback.")
                 start_time = action.get("startTime")
                 duration = action.get("durationMS")
                 if (
@@ -196,6 +242,7 @@ class SceneRunner:
                 action_duration = duration
                 if (
                     action_type == "call"
+                    and action.get("sub_type") == "fax"
                     and duration < 1000
                 ):
                     action_duration = 60_000
@@ -204,6 +251,9 @@ class SceneRunner:
                     start_time + action_duration,
                 )
                 if action_type == "blank":
+                    continue
+                if action_type == "call" and action.get("sub_type") == "phone":
+                    action["steps"] = resolve_phone_steps(action.get("steps"), assets)
                     continue
                 asset_id = action.get("file")
                 if not isinstance(asset_id, str) or asset_id not in assets:
@@ -319,7 +369,9 @@ class SceneRunner:
     async def run_action(self, action, propagate_errors=False, persistent=False):
         try:
             action_type = action["type"]
-            if action_type == "call":
+            if action_type == "call" and action.get("sub_type") == "phone":
+                await self.fax_controller.place_phone_call(action["steps"])
+            elif action_type == "call":
                 await self.fax_controller.send_fax(Path(action["file"]))
             elif action_type == "audio":
                 await self._play_audio(action, persistent)

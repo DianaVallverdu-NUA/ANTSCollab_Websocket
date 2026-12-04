@@ -1,0 +1,176 @@
+"""Interactive phone calls driven through the Asterisk AGI protocol."""
+
+import asyncio
+import logging
+import math
+import os
+import re
+import time
+from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
+
+PHONE_DIGITS = frozenset("0123456789*#")
+MENU_ATTEMPTS = 3
+MAX_STEPS = 50
+MAX_RECORD_SECONDS = 600
+
+
+class CallEnded(Exception):
+    """The caller hung up."""
+
+
+def _positive_number(value, name):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive number.")
+
+
+def _sound_id(sound, name, assets):
+    if not isinstance(sound, dict) or not isinstance(sound.get("file"), str):
+        raise ValueError(f"Phone call {name} needs a sound.")
+    asset_id = sound["file"]
+    if asset_id not in assets:
+        raise ValueError("A phone call references a missing asset.")
+    path = Path(assets[asset_id])
+    if not path.is_file():
+        raise ValueError("A phone call references an unavailable asset.")
+    return str(path)
+
+
+def resolve_phone_steps(steps, assets):
+    """Validate steps and return a copy whose sound files are real paths."""
+    if not isinstance(steps, list) or not steps or len(steps) > MAX_STEPS:
+        raise ValueError("A phone call needs between 1 and 50 steps.")
+    resolved = []
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError("Invalid phone call step.")
+        kind = step.get("type")
+        if kind == "play":
+            resolved.append(
+                {"type": "play", "file": _sound_id(step.get("sound"), "sound", assets)}
+            )
+        elif kind == "menu":
+            options = step.get("options")
+            if not isinstance(options, list) or not options:
+                raise ValueError("A keypad menu needs at least one key option.")
+            digits = set()
+            resolved_options = {}
+            for option in options:
+                digit = option.get("digit") if isinstance(option, dict) else None
+                if (
+                    not isinstance(digit, str)
+                    or len(digit) != 1
+                    or digit not in PHONE_DIGITS
+                    or digit in digits
+                ):
+                    raise ValueError("Keypad menu keys must be unique phone keys.")
+                digits.add(digit)
+                resolved_options[digit] = _sound_id(option.get("sound"), "option", assets)
+            _positive_number(step.get("timeoutSeconds"), "Menu wait time")
+            invalid = step.get("invalidSound")
+            resolved.append(
+                {
+                    "type": "menu",
+                    "prompt": _sound_id(step.get("prompt"), "menu prompt", assets),
+                    "options": resolved_options,
+                    "invalid": _sound_id(invalid, "wrong key sound", assets)
+                    if invalid
+                    else None,
+                    "timeout": step["timeoutSeconds"],
+                }
+            )
+        elif kind == "record":
+            _positive_number(step.get("maxSeconds"), "Recording length")
+            if step["maxSeconds"] > MAX_RECORD_SECONDS:
+                raise ValueError("Recordings can be at most 10 minutes long.")
+            prompt = step.get("prompt")
+            resolved.append(
+                {
+                    "type": "record",
+                    "prompt": _sound_id(prompt, "recording prompt", assets)
+                    if prompt
+                    else None,
+                    "max_seconds": step["maxSeconds"],
+                }
+            )
+        else:
+            raise ValueError(f"Unsupported phone call step: {kind}.")
+    return resolved
+
+
+def recordings_dir():
+    configured = os.environ.get("ANTS_RECORDINGS_DIR")
+    if configured:
+        return Path(configured)
+    return Path("/fax/recordings") if Path("/fax").is_dir() else Path(__file__).parent / "recordings"
+
+
+class AgiChannel:
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+
+    async def command(self, text):
+        self.writer.write(f"{text}\n".encode())
+        await self.writer.drain()
+        line = (await self.reader.readline()).decode("utf-8", "replace").strip()
+        if not line:
+            raise CallEnded
+        match = re.match(r"(\d+)\s+result=(-?\d+)", line)
+        if not match or match.group(1) != "200":
+            raise CallEnded
+        return int(match.group(2)), line
+
+    async def stream(self, path, digits=""):
+        """Play a sound; returns the interrupting key or None."""
+        result, _ = await self.command(
+            f'STREAM FILE "{Path(path).with_suffix("")}" "{digits}"'
+        )
+        if result < 0:
+            raise CallEnded
+        return chr(result) if result else None
+
+    async def wait_digit(self, seconds):
+        result, _ = await self.command(f"WAIT FOR DIGIT {int(seconds * 1000)}")
+        if result < 0:
+            raise CallEnded
+        return chr(result) if result else None
+
+    async def record(self, path, seconds):
+        _, line = await self.command(
+            f'RECORD FILE "{path}" wav "#" {int(seconds * 1000)} 0 BEEP'
+        )
+        if "hangup" in line.lower():
+            raise CallEnded
+
+
+async def run_phone_script(channel, steps, directory=None, clock=time.time):
+    """Run resolved steps over an AGI channel. Returns when the call is done."""
+    directory = Path(directory) if directory else recordings_dir()
+    recorded = 0
+    for step in steps:
+        if step["type"] == "play":
+            await channel.stream(step["file"])
+        elif step["type"] == "menu":
+            for _ in range(MENU_ATTEMPTS):
+                key = await channel.stream(step["prompt"], "".join(PHONE_DIGITS))
+                if key is None:
+                    key = await channel.wait_digit(step["timeout"])
+                if key in step["options"]:
+                    await channel.stream(step["options"][key])
+                    break
+                if key is not None and step["invalid"]:
+                    await channel.stream(step["invalid"])
+        else:
+            if step["prompt"]:
+                await channel.stream(step["prompt"])
+            directory.mkdir(parents=True, exist_ok=True)
+            recorded += 1
+            name = directory / f"call-{int(clock())}-{recorded}"
+            await channel.record(name, step["max_seconds"])

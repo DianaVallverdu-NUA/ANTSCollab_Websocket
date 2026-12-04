@@ -68,7 +68,7 @@ class SceneRunnerTests(unittest.TestCase):
                         {
                             "id": "action-1",
                             "type": "call",
-                            "sub_type": "phone",
+                            "sub_type": "sms",
                             "file": "asset-id",
                             "startTime": 0,
                             "durationMS": 1000,
@@ -78,7 +78,7 @@ class SceneRunnerTests(unittest.TestCase):
             ]
         }
 
-        with self.assertRaisesRegex(ValueError, "Only fax calls"):
+        with self.assertRaisesRegex(ValueError, "Only fax and phone calls"):
             SceneRunner.resolve_scene_assets(scene, {})
 
     def test_unknown_fax_duration_reserves_one_minute(self):

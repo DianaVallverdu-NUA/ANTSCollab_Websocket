@@ -278,6 +278,11 @@ async def handle_agi(reader, writer, cue_runner, endpoint):
                 raise ValueError("Invalid AGI request.")
             fields[key] = value.strip()
         channel = fields.get("agi_channel", "")
+        if fields.get("agi_network_script") == "phone":
+            if not channel.startswith(f"PJSIP/{endpoint}-"):
+                raise ValueError("Call did not originate from the phone endpoint.")
+            await cue_runner.scene_runner.fax_controller.handle_phone_agi(reader, writer)
+            return
         kind = fields.get("agi_arg_1")
         number = fields.get("agi_arg_2", "")
         if not channel.startswith(f"PJSIP/{endpoint}-"):
