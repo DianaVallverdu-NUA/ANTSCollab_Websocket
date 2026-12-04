@@ -15,16 +15,12 @@ def cue(name, trigger=None, cue_type="sequential", scene=None):
     }
 
 
-from scene_runner import FaxController
-
-
 class FakeSceneRunner:
     def __init__(self):
         self.started = []
         self.scenes = []
         self.release = asyncio.Event()
         self.background_events = []
-        self.fax_controller = FaxController()
 
     async def stop(self):
         pass

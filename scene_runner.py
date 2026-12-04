@@ -24,41 +24,9 @@ class FaxController:
         )
         self._call_lock = asyncio.Lock()
         self._pending_phone = None
-        self._live_call = None
 
-    def hold_live_call(self, reader, writer):
-        """Keep a call the audience dialled open for outgoing phone actions."""
-        call = {
-            "channel": AgiChannel(reader, writer),
-            "released": asyncio.get_running_loop().create_future(),
-            "busy": False,
-        }
-        self._live_call = call
-        return call
-
-    def release_live_call(self):
-        call, self._live_call = self._live_call, None
-        if call and not call["released"].done():
-            call["released"].set_result(True)
-
-    async def _run_on_live_call(self, steps):
-        call = self._live_call
-        if call is None or call["busy"]:
-            raise RuntimeError("No call from the audience is in progress.")
-        call["busy"] = True
-        try:
-            await run_phone_script(call["channel"], steps)
-        except CallEnded:
-            LOGGER.info("The caller hung up.")
-            self.release_live_call()
-        finally:
-            call["busy"] = False
-
-    async def place_phone_call(self, steps, direction="incoming"):
-        """Run steps on the dialled call, or ring the handset and run them on answer."""
-        if direction == "outgoing":
-            await self._run_on_live_call(steps)
-            return
+    async def place_phone_call(self, steps):
+        """Ring the handset; when picked up, run the steps through AGI."""
         async with self._call_lock:
             if await self._endpoint_busy():
                 raise RuntimeError("The phone endpoint is already in use.")
@@ -285,8 +253,6 @@ class SceneRunner:
                 if action_type == "blank":
                     continue
                 if action_type == "call" and action.get("sub_type") == "phone":
-                    if action.get("direction", "incoming") not in ("incoming", "outgoing"):
-                        raise ValueError("Invalid phone call direction.")
                     action["steps"] = resolve_phone_steps(action.get("steps"), assets)
                     continue
                 asset_id = action.get("file")
@@ -404,9 +370,7 @@ class SceneRunner:
         try:
             action_type = action["type"]
             if action_type == "call" and action.get("sub_type") == "phone":
-                await self.fax_controller.place_phone_call(
-                    action["steps"], action.get("direction", "incoming")
-                )
+                await self.fax_controller.place_phone_call(action["steps"])
             elif action_type == "call":
                 await self.fax_controller.send_fax(Path(action["file"]))
             elif action_type == "audio":

@@ -117,38 +117,44 @@ class ScriptTests(unittest.TestCase):
             asyncio.run(run_phone_script(Hangup([]), [{"type": "play", "file": "/p/a.wav"}]))
 
 
-class LiveCallTests(unittest.TestCase):
-    def test_outgoing_action_runs_on_held_call_and_release_ends_it(self):
+class TriggerCallTests(unittest.TestCase):
+    def test_trigger_call_logic_is_resolved_and_run_on_dialled_call(self):
         from unittest import mock
-        from scene_runner import FaxController
-        from cue_runner import CueRunner
+        import cue_runner
+        from cue_runner import CueRunner, handle_agi, validate_cues
 
         async def scenario():
-            controller = FaxController()
-            call = controller.hold_live_call(mock.Mock(), mock.Mock())
-            ran = []
+            with tempfile.TemporaryDirectory() as directory:
+                sound = Path(directory) / "a.wav"
+                sound.touch()
+                trigger = {"type": "outgoing_phone_call", "value": "123",
+                           "steps": [{"type": "play", "sound": snd("a")}]}
+                scene = {"durationMS": 0, "tracks": []}
+                cues = validate_cues(
+                    [{"id": "c", "label": "c", "type": "sequential", "trigger": trigger, "scene": scene}],
+                    SceneRunner, {"a": sound},
+                )
+                self.assertEqual(cues[0]["trigger"]["steps"][0]["file"], str(sound))
 
-            async def fake_script(channel, steps):
-                ran.append((channel, steps))
+                runner = CueRunner(mock.Mock())
+                runner._armed = {0: cues[0]}
+                runner.notify = mock.Mock()
+                self.assertEqual(runner.phone_steps("123"), cues[0]["trigger"]["steps"])
+                self.assertIsNone(runner.phone_steps("999"))
 
-            with mock.patch("scene_runner.run_phone_script", fake_script):
-                await controller.place_phone_call([{"type": "play"}], "outgoing")
-            self.assertEqual(ran[0][0], call["channel"])
-            self.assertFalse(call["released"].done())
-            controller.release_live_call()
-            self.assertTrue(call["released"].done())
-            with self.assertRaises(RuntimeError):
-                await controller.place_phone_call([], "outgoing")
+                ran = []
 
-            runner = CueRunner(mock.Mock())
-            action = {"type": "call", "sub_type": "phone", "direction": "outgoing"}
-            cue = {"trigger": {"type": "outgoing_phone_call", "value": "123"},
-                   "scene": {"tracks": [{"actions": [action]}]}}
-            runner._armed = {0: cue}
-            self.assertTrue(runner.expects_live_call("outgoing_phone_call", "123"))
-            self.assertFalse(runner.expects_live_call("outgoing_phone_call", "999"))
-            action["direction"] = "incoming"
-            self.assertFalse(runner.expects_live_call("outgoing_phone_call", "123"))
+                async def fake_script(channel, steps):
+                    ran.append(steps)
+
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"agi_channel: PJSIP/1000-1\nagi_arg_1: outgoing_phone_call\nagi_arg_2: 123\n\n")
+                writer = mock.Mock()
+                writer.wait_closed = mock.AsyncMock()
+                with mock.patch.object(cue_runner, "run_phone_script", fake_script):
+                    await handle_agi(reader, writer, runner, "1000")
+                self.assertEqual(ran, [cues[0]["trigger"]["steps"]])
+                runner.notify.assert_called_once_with("outgoing_phone_call", "123")
 
         asyncio.run(scenario())
 

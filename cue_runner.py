@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 
+from phone_call import AgiChannel, CallEnded, resolve_phone_steps, run_phone_script
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -30,11 +32,13 @@ def validate_cues(cues, scene_runner, assets):
             raise ValueError("Each scene cue must have a scene.")
         if cue_type == "easter_egg" and trigger is None:
             raise ValueError("Easter Egg cues require a trigger.")
-        for trigger in (trigger, cue.get("endTrigger")):
+        resolved_triggers = {}
+        for field, trigger in (("trigger", trigger), ("endTrigger", cue.get("endTrigger"))):
             if trigger is None:
                 continue
             if not isinstance(trigger, dict):
                 raise ValueError("Invalid cue trigger.")
+            resolved_triggers[field] = trigger
             kind, value = trigger.get("type"), trigger.get("value")
             if not isinstance(value, str):
                 raise ValueError("Invalid cue trigger value.")
@@ -48,6 +52,11 @@ def validate_cues(cues, scene_runner, assets):
             elif kind in ("outgoing_fax", "outgoing_phone_call"):
                 if not re.fullmatch(r"[0-9]+", value):
                     raise ValueError("Phone and fax trigger numbers must contain digits only.")
+                if kind == "outgoing_phone_call" and trigger.get("steps"):
+                    resolved_triggers[field] = {
+                        **trigger,
+                        "steps": resolve_phone_steps(trigger["steps"], assets),
+                    }
             else:
                 raise ValueError("Unsupported cue trigger.")
         background = {}
@@ -61,8 +70,8 @@ def validate_cues(cues, scene_runner, assets):
             "id": cue.get("id"),
             "label": cue.get("label"),
             "type": cue_type,
-            "trigger": cue.get("trigger"),
-            "endTrigger": cue.get("endTrigger"),
+            "trigger": resolved_triggers.get("trigger"),
+            "endTrigger": resolved_triggers.get("endTrigger"),
             "endCueId": cue.get("endCueId"),
             "scene": scene_runner.resolve_scene_assets(cue["scene"], assets) if cue_type != "background" else None,
             **background,
@@ -106,28 +115,18 @@ class CueRunner:
                     self.notify, "button", pin
                 )
 
-    def _release_live_call(self):
-        controller = getattr(self.scene_runner, "fax_controller", None)
-        if controller is not None:
-            controller.release_live_call()
-
-    def expects_live_call(self, kind, value):
-        """True when a matching cue has an outgoing phone action to run on this call."""
-        if kind != "outgoing_phone_call":
-            return False
-        return any(
-            cue["trigger"]["type"] == kind
-            and cue["trigger"]["value"] == value
-            and cue.get("scene")
-            and any(
-                action.get("type") == "call"
-                and action.get("sub_type") == "phone"
-                and action.get("direction") == "outgoing"
-                for track in cue["scene"]["tracks"]
-                for action in track["actions"]
-            )
-            for cue in self._armed.values()
-        )
+    def phone_steps(self, number):
+        """Call logic for a number the audience dialled, if any armed trigger has it."""
+        triggers = [cue["trigger"] for cue in self._armed.values()]
+        triggers += list(self._end_triggers.values())
+        for trigger in triggers:
+            if (
+                trigger["type"] == "outgoing_phone_call"
+                and trigger["value"] == number
+                and trigger.get("steps")
+            ):
+                return trigger["steps"]
+        return None
 
     def notify(self, kind, value):
         for owner, trigger in list(self._end_triggers.items()):
@@ -243,10 +242,7 @@ class CueRunner:
                     async def after_action(action):
                         if action["type"] in ("led_strip", "led_strip_sequence") and not self.scene_runner.light_active:
                             self._start_background()
-                    try:
-                        await self.scene_runner.run_scene(cue["scene"], None, before_action, after_action)
-                    finally:
-                        self._release_live_call()
+                    await self.scene_runner.run_scene(cue["scene"], None, before_action, after_action)
                     self._start_background()
                     if cue["type"] == "sequential":
                         next_index = self._advance(cues, next_index)
@@ -285,7 +281,6 @@ class CueRunner:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._disarm()
-        self._release_live_call()
         if self._asset_dir is not None:
             shutil.rmtree(self._asset_dir, ignore_errors=True)
             self._asset_dir = None
@@ -316,16 +311,14 @@ async def handle_agi(reader, writer, cue_runner, endpoint):
             raise ValueError("Call did not originate from the fax endpoint.")
         if kind not in ("outgoing_fax", "outgoing_phone_call") or not re.fullmatch(r"[0-9]+", number):
             raise ValueError("Invalid AGI trigger.")
-        controller = cue_runner.scene_runner.fax_controller
-        call = (
-            controller.hold_live_call(reader, writer)
-            if cue_runner.expects_live_call(kind, number)
-            else None
-        )
+        steps = cue_runner.phone_steps(number) if kind == "outgoing_phone_call" else None
         cue_runner.notify(kind, number)
-        if call is not None:
-            # the scene's outgoing phone actions use this call until it ends
-            await asyncio.wait_for(call["released"], timeout=3600)
+        if steps:
+            # the cue's scene runs in parallel while the call logic plays on this call
+            try:
+                await run_phone_script(AgiChannel(reader, writer), steps)
+            except CallEnded:
+                LOGGER.info("The caller hung up.")
     except (ValueError, UnicodeDecodeError, asyncio.TimeoutError):
         LOGGER.exception("Invalid cue AGI event.")
     finally:
