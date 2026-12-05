@@ -455,8 +455,8 @@ class SceneRunner:
         if isinstance(period, bool) or not isinstance(period, (int, float)) or period <= 0:
             raise ValueError("Pulsing light duration must be positive.")
         led.pulse(
-            fade_in_time=period / 2000,
-            fade_out_time=period / 2000,
+            fade_in_time=period / 1000,
+            fade_out_time=period / 1000,
             on_color=self._color(asset.get("startColour")),
             off_color=self._color(asset.get("endColour")),
             n=None,
