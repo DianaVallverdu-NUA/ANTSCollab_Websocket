@@ -52,6 +52,12 @@ def resolve_phone_steps(steps, assets):
         if not isinstance(step, dict):
             raise ValueError("Invalid phone call step.")
         kind = step.get("type")
+        repeat_key = step.get("repeatKey") if kind != "record" else None
+        if repeat_key is not None and (
+            not isinstance(repeat_key, str) or len(repeat_key) != 1
+            or repeat_key not in PHONE_DIGITS
+        ):
+            raise ValueError("Repeat key must be one phone key.")
         if kind == "play":
             resolved.append(
                 {"type": "play", "file": _sound_id(step.get("sound"), "sound", assets)}
@@ -74,6 +80,8 @@ def resolve_phone_steps(steps, assets):
                 digits.add(digit)
                 resolved_options[digit] = _sound_id(option.get("sound"), "option", assets)
             _positive_number(step.get("timeoutSeconds"), "Menu wait time")
+            if repeat_key and any(digit.startswith(repeat_key) for digit in digits):
+                raise ValueError("Repeat key conflicts with a menu option.")
             invalid = step.get("invalidSound")
             resolved.append(
                 {
@@ -102,6 +110,7 @@ def resolve_phone_steps(steps, assets):
             )
         else:
             raise ValueError(f"Unsupported phone call step: {kind}.")
+        resolved[-1]["repeat_key"] = repeat_key
     return resolved
 
 
@@ -164,29 +173,41 @@ async def read_choice(channel, key, options):
         key += more
 
 
+async def stream_repeating(channel, path, repeat_key=None, digits=""):
+    accepted = "".join(set(digits + (repeat_key or "")))
+    while True:
+        key = await channel.stream(path, accepted)
+        if not repeat_key or key != repeat_key:
+            return key
+
+
 async def run_phone_script(channel, steps, directory=None, clock=time.time):
     """Run resolved steps over an AGI channel. Returns when the call is done."""
     directory = Path(directory) if directory else recordings_dir()
     recorded = 0
     for step in steps:
+        repeat_key = step.get("repeat_key")
         if step["type"] == "play":
-            await channel.stream(step["file"])
+            await stream_repeating(channel, step["file"], repeat_key)
         elif step["type"] == "menu":
             for _ in range(MENU_ATTEMPTS):
-                key = await channel.stream(step["prompt"], "".join(PHONE_DIGITS))
-                if key is None:
-                    key = await channel.wait_digit(step["timeout"])
+                while True:
+                    key = await stream_repeating(channel, step["prompt"], repeat_key, "".join(PHONE_DIGITS))
+                    if key is None:
+                        key = await channel.wait_digit(step["timeout"])
+                    if not repeat_key or key != repeat_key:
+                        break
                 if key is None:
                     continue
                 choice = await read_choice(channel, key, step["options"])
                 if choice is not None:
-                    await channel.stream(step["options"][choice])
+                    await stream_repeating(channel, step["options"][choice], repeat_key)
                     break
                 if step["invalid"]:
-                    await channel.stream(step["invalid"])
+                    await stream_repeating(channel, step["invalid"], repeat_key)
         else:
             if step["prompt"]:
-                await channel.stream(step["prompt"])
+                await stream_repeating(channel, step["prompt"], repeat_key)
             directory.mkdir(parents=True, exist_ok=True)
             recorded += 1
             name = directory / f"call-{int(clock())}-{recorded}"

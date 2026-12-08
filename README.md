@@ -49,7 +49,8 @@ by the Raspberry Pi; blank actions only reserve timeline duration.
 
 The GUI sends `load_cues` followed by the same binary asset frames as
 `play_scene`. Each cue contains its saved scene and either a complete trigger
-or `null`, plus a `type` of `sequential`, `easter_egg`, or `background` (omitted means
+or `null`, plus a `type` of `sequential`, `outgoing_phone_call`, `outgoing_fax`,
+`easter_egg`, `background_sound`, `background_light`, or `background_end` (omitted means
 sequential). The server validates every scene before accepting the upload.
 Testing a cue uses the same command with the selected cue and its descendants
 in depth-first order and `test: true`; Easter Egg tests fire only once.
@@ -63,22 +64,29 @@ armed and each trigger queues another playback. Easter Eggs do not prevent
 later sequential cues from arming. Triggered scenes play serially: an Easter
 Egg waits for any playing scene, and later triggered scenes wait for it.
 Triggers received before a cue is armed are ignored.
+Phone and fax cues wait for the audience to dial their configured number.
+Phone scripts finish (or the caller hangs up) before the next cue starts.
+Fax cues accept multiple dialled numbers and advance after fax reception ends
+on any one of them. Older single-number cues remain supported.
 
-Background cues contain optional `backgroundSound` and `backgroundLight`
-asset IDs, optional `endTrigger`, and optional `endCueId`. They apply in cue
-order, independently of scenes, and immediately allow subsequent cues to arm.
-Each specified kind replaces only that kind; omitted kinds are unchanged.
-An end trigger, or the start of the named end cue, stops only assets still
-owned by that background cue. Scene audio can play over background audio;
+Scoped backgrounds carry a `backgroundSound` or `backgroundLight` asset ID,
+and must be followed by at least one child and a matching `background_end`
+marker with `backgroundOwner` set to the opening cue ID. Markers must be
+balanced and properly nested. The background stops at its end marker; when a
+same-kind inner background ends, the outer one resumes. Easter Eggs armed
+inside remain armed independently. Scene audio can play over background audio;
 scene light temporarily takes over and background light resumes afterwards.
-State actions in a scene run for their scene duration and are not persistent
-backgrounds. Loaded Easter Eggs and ongoing backgrounds remain active until
-playback is replaced, ended, or the server stops, so their uploaded assets are
-retained for that period.
+The legacy `background` type remains supported for older clients.
+
+Light-sequence frames can specify `effect` as `constant` (the default),
+`transition`, `blink`, or `twinkle`. Transition and twinkle require
+`endColour`. Blink uses 3 seconds on and 1 second in the previous colour;
+twinkle alternates on and off colours each second. Each effect is bounded by
+its frame duration in milliseconds.
 
 Button triggers use BCM GPIO numbers and gpiozero's default pull-up wiring:
 connect the button between the selected GPIO and ground. Do not select RGB
-light pins. Fax and phone triggers need a dedicated Asterisk dialplan:
+light pins. Fax and phone cues need a dedicated Asterisk dialplan:
 
 1. Copy `asterisk-cues.conf` into `/etc/asterisk/asterisk-cues.conf`, add
    `#include asterisk-cues.conf` to `/etc/asterisk/extensions_custom.conf`,
@@ -90,8 +98,10 @@ light pins. Fax and phone triggers need a dedicated Asterisk dialplan:
    The endpoint must use PJSIP and match `ASTERISK_FAX_ENDPOINT_ID`.
 
 The dialplan answers the call and listens for fax CNG/T.38 for eight seconds.
-A detected fax triggers the fax cue immediately and is received into `/tmp`;
-otherwise the phone cue triggers after the listening period. Test these
+A detected fax is received into `/tmp` and notifies the cue service on
+hangup; otherwise the phone cue starts after the listening period. Replace
+the installed dialplan with the updated `asterisk-cues.conf` and reload it
+when upgrading. Test these
 settings with the actual ATA and fax machine; a fax that starts signalling
 after the listening window will be classified as a phone call. This dialplan
 answers calls rather than routing them to an external telephone network.
@@ -102,9 +112,10 @@ A scene `call` action with `sub_type: "phone"` rings the handset and, once it is
 answered, runs its steps over FastAGI: play a sound, a keypad menu (the prompt
 repeats up to three times, a pressed key plays its response sound) and voice
 recording. This needs the `[ants-phone]` context from `asterisk-cues.conf`.
-An outgoing phone call trigger can also carry steps, which run on the call the
-audience dialled (while the cue's scene plays alongside) before the call is
-hung up. Scenes only contain incoming calls.
+A sequential phone cue carries steps which run on the call the audience
+dials. Scenes only contain incoming calls. Each phone step can specify a
+repeat key to restart its current sound; repeat keys cannot conflict with a
+keypad menu's option prefixes.
 Sounds must be 8000Hz mono 16-bit `.wav` files (the GUI enforces this).
 Asterisk must be able to read the upload directory and write to the recordings
 directory, `/fax/recordings` (or `recordings` beside `serve.py`), which can be

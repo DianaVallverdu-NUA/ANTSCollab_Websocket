@@ -16,6 +16,8 @@ def validate_cues(cues, scene_runner, assets):
     if not isinstance(cues, list) or not cues:
         raise ValueError("At least one cue is required.")
     result = []
+    scope_stack = []
+    cue_ids = set()
     led_pins = {
         int(os.environ.get("GPIO_RED_PIN", "17")),
         int(os.environ.get("GPIO_GREEN_PIN", "27")),
@@ -26,10 +28,52 @@ def validate_cues(cues, scene_runner, assets):
             raise ValueError("Invalid cue.")
         trigger = cue.get("trigger")
         cue_type = cue.get("type", "sequential")
-        if cue_type not in ("sequential", "easter_egg", "background"):
+        if cue_type not in ("sequential", "easter_egg", "background", "background_sound", "background_light", "background_end", "outgoing_phone_call", "outgoing_fax"):
             raise ValueError("Invalid cue type.")
-        if cue_type != "background" and not isinstance(cue.get("scene"), dict):
+        is_background = cue_type in ("background", "background_sound", "background_light", "background_end")
+        call_cue = cue_type in ("outgoing_phone_call", "outgoing_fax")
+        if not is_background and not call_cue and not isinstance(cue.get("scene"), dict):
             raise ValueError("Each scene cue must have a scene.")
+        if cue_type == "background_end" and not isinstance(cue.get("backgroundOwner"), str):
+            raise ValueError("Invalid background end marker.")
+        cue_id = cue.get("id")
+        if cue_id is not None:
+            if not isinstance(cue_id, str) or not cue_id or cue_id in cue_ids:
+                raise ValueError("Cue IDs must be unique non-empty strings.")
+            cue_ids.add(cue_id)
+        if cue_type in ("background_sound", "background_light"):
+            if not cue_id:
+                raise ValueError("Scoped backgrounds require an ID.")
+            scope_stack.append((cue_id, len(result)))
+        elif cue_type == "background_end":
+            if not scope_stack or scope_stack[-1][0] != cue["backgroundOwner"]:
+                raise ValueError("Unbalanced background cue scope.")
+            _, start = scope_stack.pop()
+            if len(result) == start + 1:
+                raise ValueError("A background cue must have a sub-cue.")
+        if call_cue:
+            number = cue.get("number")
+            numbers = cue.get("numbers")
+            if numbers is None:
+                numbers = [{"number": number}]
+            if not isinstance(numbers, list) or not numbers:
+                raise ValueError("At least one phone number is required.")
+            if any(not isinstance(item, dict) or not isinstance(item.get("number"), str)
+                   or not re.fullmatch(r"[0-9]+", item["number"]) for item in numbers):
+                raise ValueError("Phone and fax cue numbers must contain digits only.")
+            if len({item["number"] for item in numbers}) != len(numbers):
+                raise ValueError("Phone and fax cue numbers must be unique.")
+            trigger = {"type": cue_type, "value": numbers[0]["number"]}
+            if cue_type == "outgoing_phone_call":
+                trigger["steps"] = resolve_phone_steps(cue.get("steps"), assets)
+                trigger["numbers"] = {
+                    item["number"]: resolve_phone_steps(
+                        [{"type": "play", "sound": item["sound"]}], assets
+                    ) if item.get("sound") else []
+                    for item in numbers
+                }
+            else:
+                trigger["numbers"] = {item["number"]: [] for item in numbers}
         if cue_type == "easter_egg" and trigger is None:
             raise ValueError("Easter Egg cues require a trigger.")
         resolved_triggers = {}
@@ -52,7 +96,7 @@ def validate_cues(cues, scene_runner, assets):
             elif kind in ("outgoing_fax", "outgoing_phone_call"):
                 if not re.fullmatch(r"[0-9]+", value):
                     raise ValueError("Phone and fax trigger numbers must contain digits only.")
-                if kind == "outgoing_phone_call" and trigger.get("steps"):
+                if kind == "outgoing_phone_call" and trigger.get("steps") and not call_cue:
                     resolved_triggers[field] = {
                         **trigger,
                         "steps": resolve_phone_steps(trigger["steps"], assets),
@@ -66,6 +110,10 @@ def validate_cues(cues, scene_runner, assets):
                 if not isinstance(asset_id, str) or asset_id not in assets or not assets[asset_id].is_file():
                     raise ValueError("A background cue references a missing asset.")
                 background[field] = str(assets[asset_id])
+        if cue_type == "background_sound" and "backgroundSound" not in background:
+            raise ValueError("Background sound is required.")
+        if cue_type == "background_light" and "backgroundLight" not in background:
+            raise ValueError("Background light is required.")
         result.append({
             "id": cue.get("id"),
             "label": cue.get("label"),
@@ -73,9 +121,12 @@ def validate_cues(cues, scene_runner, assets):
             "trigger": resolved_triggers.get("trigger"),
             "endTrigger": resolved_triggers.get("endTrigger"),
             "endCueId": cue.get("endCueId"),
-            "scene": scene_runner.resolve_scene_assets(cue["scene"], assets) if cue_type != "background" else None,
+            "backgroundOwner": cue.get("backgroundOwner"),
+            "scene": scene_runner.resolve_scene_assets(cue["scene"], assets) if not is_background and not call_cue else None,
             **background,
         })
+    if scope_stack:
+        raise ValueError("Unclosed background cue scope.")
     return result
 
 
@@ -92,6 +143,7 @@ class CueRunner:
         self._ending_tasks = set()
         self._end_triggers = {}
         self._asset_dir = None
+        self._active_calls = {}
 
     def _sync_buttons(self):
         pins = {
@@ -130,19 +182,24 @@ class CueRunner:
 
     def notify(self, kind, value):
         for owner, trigger in list(self._end_triggers.items()):
-            if trigger["type"] == kind and trigger["value"] == value:
+            if trigger["type"] == kind and (
+                trigger["value"] == value or value in trigger.get("numbers", {})
+            ):
                 self._end_background_now(owner)
                 self._queue.put_nowait(("ended", None, owner))
         for index, cue in list(self._armed.items()):
             trigger = cue["trigger"]
-            if trigger["type"] == kind and trigger["value"] == value:
+            if trigger["type"] == kind and (
+                trigger["value"] == value or value in trigger.get("numbers", {})
+            ):
                 self._queue.put_nowait(("cue", index, cue))
-                if cue["type"] == "sequential" or self._test:
+                if cue["type"] in ("sequential", "outgoing_phone_call", "outgoing_fax") or self._test:
                     del self._armed[index]
         self._sync_buttons()
 
     def _disarm(self):
         self._armed.clear()
+        self._active_calls.clear()
         self._end_triggers.clear()
         for button in self._buttons.values():
             button.close()
@@ -156,13 +213,16 @@ class CueRunner:
             else:
                 self._armed[index] = cue
             index += 1
-            if cue["type"] in ("sequential", "background"):
+            if cue["type"] in ("sequential", "background", "background_sound", "background_light", "background_end", "outgoing_phone_call", "outgoing_fax"):
                 break
         self._sync_buttons()
         return index
 
     def _start_background(self):
+        active = {}
         for action in self._background:
+            active[action["type"]] = action
+        for action in active.values():
             if any(existing is action for existing in self._background_tasks.values()):
                 continue
             task = asyncio.create_task(self.scene_runner.run_action(action, True, True))
@@ -214,12 +274,13 @@ class CueRunner:
                     continue
                 for owner in {action["owner"] for action in self._background if action.get("endCueId") == cue["id"]}:
                     await self._end_background(owner)
-                if cue["type"] == "background":
+                if cue["type"] in ("background", "background_sound", "background_light"):
                     for field, action_type in (("backgroundSound", "audio"), ("backgroundLight", "led_strip")):
                         if field not in cue:
                             continue
                         await self._stop_background({action_type})
-                        self._background = [action for action in self._background if action["type"] != action_type]
+                        if cue["type"] == "background":
+                            self._background = [action for action in self._background if action["type"] != action_type]
                         self._background.append({
                             "id": cue["id"], "owner": cue["id"], "endCueId": cue.get("endCueId"),
                             "type": action_type, "kind": "state", "file": cue[field],
@@ -235,9 +296,18 @@ class CueRunner:
                     self._sync_buttons()
                     self._start_background()
                     next_index = self._advance(cues, next_index)
+                elif cue["type"] == "background_end":
+                    await self._end_background(cue["backgroundOwner"])
+                    self._start_background()
+                    next_index = self._advance(cues, next_index)
+                elif cue["type"] in ("outgoing_phone_call", "outgoing_fax"):
+                    next_index = self._advance(cues, next_index)
                 else:
                     async def before_action(action):
                         if action["type"] in ("led_strip", "led_strip_sequence"):
+                            previous_color = self.scene_runner.light_color
+                            if previous_color is not None:
+                                action["_previous_light_color"] = previous_color
                             await self._stop_background({"led_strip"})
                     async def after_action(action):
                         if action["type"] in ("led_strip", "led_strip_sequence") and not self.scene_runner.light_active:
@@ -311,14 +381,36 @@ async def handle_agi(reader, writer, cue_runner, endpoint):
             raise ValueError("Call did not originate from the fax endpoint.")
         if kind not in ("outgoing_fax", "outgoing_phone_call") or not re.fullmatch(r"[0-9]+", number):
             raise ValueError("Invalid AGI trigger.")
-        steps = cue_runner.phone_steps(number) if kind == "outgoing_phone_call" else None
-        cue_runner.notify(kind, number)
-        if steps:
-            # the cue's scene runs in parallel while the call logic plays on this call
-            try:
+        matched = next((cue for cue in cue_runner._armed.values()
+                        if cue["type"] == kind and (
+                            cue["trigger"]["value"] == number
+                            or number in cue["trigger"].get("numbers", {})
+                        )), None)
+        if matched and matched["id"] in cue_runner._active_calls:
+            return
+        if matched:
+            cue_runner._active_calls[matched["id"]] = matched
+        steps = (matched["trigger"].get("numbers", {}).get(number, [])
+                 + matched["trigger"].get("steps", [])) if matched else (
+            cue_runner.phone_steps(number) if kind == "outgoing_phone_call" else None
+        )
+        if not matched:
+            cue_runner.notify(kind, number)
+        try:
+            if steps:
                 await run_phone_script(AgiChannel(reader, writer), steps)
-            except CallEnded:
-                LOGGER.info("The caller hung up.")
+        except CallEnded:
+            LOGGER.info("The caller hung up.")
+        except Exception as error:
+            LOGGER.exception("Phone call playback failed.")
+            if matched and any(cue is matched for cue in cue_runner._armed.values()):
+                cue_runner._queue.put_nowait(("error", None, error))
+            return
+        finally:
+            if matched and cue_runner._active_calls.get(matched["id"]) is matched:
+                del cue_runner._active_calls[matched["id"]]
+        if matched and any(cue is matched for cue in cue_runner._armed.values()):
+            cue_runner.notify(kind, number)
     except (ValueError, UnicodeDecodeError, asyncio.TimeoutError):
         LOGGER.exception("Invalid cue AGI event.")
     finally:

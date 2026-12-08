@@ -190,6 +190,10 @@ class SceneRunner:
     def light_active(self):
         return self._led_task is not None
 
+    @property
+    def light_color(self):
+        return tuple(self._led.color) if self._led is not None and self.light_active else None
+
     @staticmethod
     def resolve_scene_assets(scene, assets):
         runnable_scene = json.loads(json.dumps(scene))
@@ -272,6 +276,11 @@ class SceneRunner:
                             raise ValueError("Light sequence frames must be objects.")
                         SceneRunner._color(frame.get("colour"))
                         SceneRunner._brightness(frame.get("brightness"))
+                        effect = frame.get("effect", "constant")
+                        if effect not in ("constant", "transition", "blink", "twinkle"):
+                            raise ValueError("Unsupported light frame effect.")
+                        if effect in ("transition", "twinkle"):
+                            SceneRunner._color(frame.get("endColour"))
                         frame_duration = frame.get("duration")
                         if (
                             isinstance(frame_duration, bool)
@@ -434,12 +443,26 @@ class SceneRunner:
         try:
             led = self._get_led()
             if action["type"] == "led_strip_sequence":
-                for frame in action["frames"]:
+                for index, frame in enumerate(action["frames"]):
                     scale = self._brightness(frame.get("brightness"))
-                    led.color = tuple(
+                    color = tuple(
                         channel * scale for channel in self._color(frame["colour"])
                     )
-                    await asyncio.sleep(max(0, frame["duration"]) / 1000)
+                    seconds = frame["duration"] / 1000
+                    effect = frame.get("effect", "constant")
+                    if effect == "transition":
+                        end = tuple(channel * scale for channel in self._color(frame["endColour"]))
+                        led.pulse(fade_in_time=0, fade_out_time=seconds, on_color=color, off_color=end, n=1, background=True)
+                    elif effect in ("blink", "twinkle"):
+                        if effect == "blink":
+                            off = action.get("_previous_light_color", led.color) if index == 0 else led.color
+                        else:
+                            off = tuple(channel * scale for channel in self._color(frame["endColour"]))
+                        led.blink(on_time=3 if effect == "blink" else 1, off_time=1,
+                                  on_color=color, off_color=off, n=None, background=True)
+                    else:
+                        led.color = color
+                    await asyncio.sleep(seconds)
             else:
                 await self._pulse_led(led, action, persistent)
         finally:
@@ -449,16 +472,24 @@ class SceneRunner:
 
     async def _pulse_led(self, led, action, persistent=False):
         asset = json.loads(Path(action["file"]).read_text(encoding="utf-8"))
-        if not isinstance(asset, dict) or asset.get("type") != "pulsing":
-            raise ValueError("State light asset must contain pulsing light data.")
+        if not isinstance(asset, dict) or asset.get("type") not in ("pulsing", "constant"):
+            raise ValueError("State light asset must contain pulsing or constant light data.")
+        brightness = self._brightness(asset.get("brightness"))
+        if asset["type"] == "constant":
+            led.color = tuple(channel * brightness for channel in self._color(asset.get("colour")))
+            if persistent:
+                await asyncio.Future()
+            else:
+                await asyncio.sleep(max(0, action["durationMS"]) / 1000)
+            return
         period = asset.get("durationMS")
         if isinstance(period, bool) or not isinstance(period, (int, float)) or period <= 0:
             raise ValueError("Pulsing light duration must be positive.")
         led.pulse(
             fade_in_time=period / 1000,
             fade_out_time=period / 1000,
-            on_color=self._color(asset.get("startColour")),
-            off_color=self._color(asset.get("endColour")),
+            on_color=tuple(channel * brightness for channel in self._color(asset.get("startColour"))),
+            off_color=tuple(channel * brightness for channel in self._color(asset.get("endColour"))),
             n=None,
             background=True,
         )

@@ -64,6 +64,9 @@ class ResolveTests(unittest.TestCase):
             [{"type": "record", "maxSeconds": 0}],
             [{"type": "menu", "prompt": snd("a"), "timeoutSeconds": 5,
               "options": [{"digit": "1", "sound": snd("a")}, {"digit": "1", "sound": snd("b")}]}],
+            [{"type": "play", "sound": snd("a"), "repeatKey": "12"}],
+            [{"type": "menu", "prompt": snd("a"), "timeoutSeconds": 5, "repeatKey": "1",
+              "options": [{"digit": "12", "sound": snd("a")}]}],
         ]
         for steps in bad:
             with self.assertRaises(ValueError):
@@ -115,6 +118,25 @@ class ScriptTests(unittest.TestCase):
 
         with self.assertRaises(CallEnded):
             asyncio.run(run_phone_script(Hangup([]), [{"type": "play", "file": "/p/a.wav"}]))
+
+    def test_repeat_key_restarts_current_sound_and_menu_prompt(self):
+        class RepeatChannel(FakeChannel):
+            def __init__(self):
+                super().__init__(["2"])
+                self.interrupts = ["*", None, "*", None, "*", None]
+
+            async def stream(self, path, digits=""):
+                self.log.append(("stream", Path(path).name, digits))
+                return self.interrupts.pop(0)
+
+        channel = RepeatChannel()
+        steps = [
+            {"type": "play", "file": "/p/a.wav", "repeat_key": "*"},
+            {**self.menu, "repeat_key": "*"},
+        ]
+        asyncio.run(run_phone_script(channel, steps))
+        self.assertEqual([item[1] for item in channel.log if item[0] == "stream"],
+                         ["a.wav", "a.wav", "prompt.wav", "prompt.wav", "two.wav", "two.wav"])
 
 
 class TriggerCallTests(unittest.TestCase):

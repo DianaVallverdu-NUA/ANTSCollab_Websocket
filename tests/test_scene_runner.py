@@ -1,11 +1,30 @@
 import tempfile
 import unittest
+import asyncio
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 from scene_runner import SceneRunner
 
 
 class SceneRunnerTests(unittest.TestCase):
+    def test_constant_and_pulsing_background_apply_brightness(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as directory:
+                file = Path(directory) / "light.json"
+                runner = SceneRunner(Mock())
+                light = Mock()
+                file.write_text(json.dumps({"type": "constant", "colour": {"r": 255, "g": 0, "b": 0}, "brightness": 50}))
+                await runner._pulse_led(light, {"file": str(file), "durationMS": 0})
+                self.assertEqual(light.color, (0.5, 0.0, 0.0))
+                file.write_text(json.dumps({"type": "pulsing", "startColour": {"r": 255, "g": 0, "b": 0},
+                                            "endColour": {"r": 0, "g": 0, "b": 255}, "durationMS": 1000, "brightness": 25}))
+                await runner._pulse_led(light, {"file": str(file), "durationMS": 0})
+                self.assertEqual(light.pulse.call_args.kwargs["on_color"], (0.25, 0.0, 0.0))
+                self.assertEqual(light.pulse.call_args.kwargs["off_color"], (0.0, 0.0, 0.25))
+        asyncio.run(run())
+
     def test_resolves_asset_references_without_mutating_source_scene(self):
         asset_id = "0b4e14e1-4a2d-4c64-b891-6972e40cfb32"
         scene = {

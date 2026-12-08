@@ -53,6 +53,84 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def report(self, status, error):
         self.reports.append((status, error))
 
+    async def test_nested_background_restores_outer_and_easter_egg_stays_armed(self):
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        def background(name):
+            return {"id": name, "label": name, "type": "background_sound",
+                    "backgroundSound": "sound"}
+        def end(name):
+            return {"id": f"end:{name}", "type": "background_end", "backgroundOwner": name}
+        egg = cue("egg", {"type": "outgoing_fax", "value": "123"}, "easter_egg")
+        cues = validate_cues([
+            background("outer"), cue("opening"), background("inner"), cue("first"), end("inner"),
+            cue("second"), egg, end("outer"), cue("after"),
+        ], SceneRunner, {"sound": sound})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        await self.wait_for(lambda: self.scene_runner.started == ["opening"])
+        await self.wait_for(lambda: ("start", "outer") in self.scene_runner.background_events)
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["opening", "first"])
+        await self.wait_for(lambda: ("start", "inner") in self.scene_runner.background_events)
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["opening", "first", "second"])
+        await self.wait_for(lambda: self.scene_runner.background_events.count(("start", "outer")) == 2)
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["opening", "first", "second", "after"])
+        self.assertIn(("stop", "outer"), self.scene_runner.background_events)
+        self.runner.notify("outgoing_fax", "123")
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started[-1] == "egg")
+        self.scene_runner.release.set()
+        self.assertTrue(self.runner._armed)
+        await self.runner.stop()
+
+    def test_scoped_background_validation_rejects_empty_or_unbalanced(self):
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        start = {"id": "bg", "type": "background_sound", "backgroundSound": "sound"}
+        end = {"id": "end", "type": "background_end", "backgroundOwner": "bg"}
+        with self.assertRaisesRegex(ValueError, "sub-cue"):
+            validate_cues([start, end], SceneRunner, {"sound": sound})
+        with self.assertRaisesRegex(ValueError, "Unclosed"):
+            validate_cues([start, cue("scene")], SceneRunner, {"sound": sound})
+        with self.assertRaisesRegex(ValueError, "Unbalanced"):
+            validate_cues([end], SceneRunner, {"sound": sound})
+
+    async def test_light_sequence_effects_use_legacy_timings_and_colors(self):
+        class Led:
+            color = (0, 0, 0)
+            calls = []
+
+            def pulse(self, **kwargs):
+                self.calls.append(("pulse", kwargs))
+
+            def blink(self, **kwargs):
+                self.calls.append(("blink", kwargs))
+
+            def off(self):
+                pass
+
+        runner = SceneRunner(None)
+        runner._led = Led()
+        red = {"r": 255, "g": 0, "b": 0}
+        blue = {"r": 0, "g": 0, "b": 255}
+        await runner._play_light({"type": "led_strip_sequence", "frames": [
+            {"colour": red, "duration": 1},
+            {"colour": blue, "duration": 1, "effect": "blink"},
+            {"colour": red, "endColour": blue, "duration": 1, "effect": "transition"},
+            {"colour": blue, "endColour": red, "duration": 1, "effect": "twinkle", "brightness": 50},
+        ]})
+        blink, transition, twinkle = runner._led.calls
+        self.assertEqual(blink[1]["on_time"], 3)
+        self.assertEqual(blink[1]["off_time"], 1)
+        self.assertEqual(blink[1]["off_color"], (1, 0, 0))
+        self.assertEqual(transition[1]["fade_out_time"], 0.001)
+        self.assertEqual(transition[1]["off_color"], (0, 0, 1))
+        self.assertEqual(twinkle[1]["on_time"], 1)
+        self.assertEqual(twinkle[1]["off_time"], 1)
+        self.assertEqual(twinkle[1]["off_color"], (0.5, 0, 0))
+
     async def wait_for(self, predicate):
         async def wait():
             while not predicate():
@@ -92,6 +170,107 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.runner.notify("outgoing_fax", "456")
         await asyncio.sleep(0)
         self.assertEqual(self.scene_runner.started, ["fax"])
+
+    async def test_phone_cue_waits_for_call_to_finish_before_next_scene(self):
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        cues = validate_cues([
+            {"id": "call", "type": "outgoing_phone_call", "number": "123",
+             "steps": [{"type": "play", "sound": {"file": "sound"}}]},
+            cue("after"),
+        ], SceneRunner, {"sound": sound})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        release = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def call_script(_channel, _steps):
+            entered.set()
+            await release.wait()
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"agi_channel: PJSIP/1000-1\nagi_arg_1: outgoing_phone_call\nagi_arg_2: 123\n\n")
+        from unittest.mock import AsyncMock, Mock
+        writer = Mock()
+        writer.wait_closed = AsyncMock()
+        with patch("cue_runner.run_phone_script", call_script):
+            task = asyncio.create_task(handle_agi(reader, writer, self.runner, "1000"))
+            await entered.wait()
+            self.assertEqual(self.scene_runner.started, [])
+            release.set()
+            await task
+            await self.wait_for(lambda: self.scene_runner.started == ["after"])
+
+    async def test_phone_cue_plays_number_specific_intro_before_shared_steps(self):
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        cues = validate_cues([
+            {"id": "call", "type": "outgoing_phone_call",
+             "numbers": [{"number": "123"}, {"number": "456", "sound": {"file": "sound"}}],
+             "steps": [{"type": "play", "sound": {"file": "sound"}}]},
+            cue("after"),
+        ], SceneRunner, {"sound": sound})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        played = []
+
+        async def call_script(_channel, steps):
+            played.extend(steps)
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"agi_channel: PJSIP/1000-1\nagi_arg_1: outgoing_phone_call\nagi_arg_2: 456\n\n")
+        from unittest.mock import AsyncMock, Mock
+        writer = Mock()
+        writer.wait_closed = AsyncMock()
+        with patch("cue_runner.run_phone_script", call_script):
+            await handle_agi(reader, writer, self.runner, "1000")
+            await self.wait_for(lambda: self.scene_runner.started == ["after"])
+        self.assertEqual(len(played), 2)
+        self.assertEqual(played[0]["file"], str(sound))
+
+    async def test_fax_cue_advances_only_on_matching_fax_event(self):
+        cues = validate_cues([
+            {"id": "fax", "type": "outgoing_fax", "number": "456"},
+            cue("after"),
+        ], SceneRunner, {})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        self.runner.notify("outgoing_fax", "999")
+        await asyncio.sleep(0)
+        self.assertEqual(self.scene_runner.started, [])
+        self.runner.notify("outgoing_fax", "456")
+        await self.wait_for(lambda: self.scene_runner.started == ["after"])
+
+    async def test_each_fax_number_advances_via_agi_only_once(self):
+        from unittest.mock import AsyncMock, Mock
+
+        for number in ("123", "456"):
+            with self.subTest(number=number):
+                cues = validate_cues([
+                    {"id": "fax", "type": "outgoing_fax",
+                     "numbers": [{"number": "123"}, {"number": "456"}]},
+                    cue("after"),
+                ], SceneRunner, {})
+                self.scene_runner.started.clear()
+                await self.runner.start(cues, Path(self.temp.name), self.report)
+                self.runner.notify("outgoing_fax", "999")
+                await asyncio.sleep(0)
+                self.assertEqual(self.scene_runner.started, [])
+                reader = asyncio.StreamReader()
+                reader.feed_data(
+                    f"agi_channel: PJSIP/1000-1\nagi_arg_1: outgoing_fax\nagi_arg_2: {number}\n\n".encode()
+                )
+                writer = Mock()
+                writer.wait_closed = AsyncMock()
+                await handle_agi(reader, writer, self.runner, "1000")
+                await self.wait_for(lambda: self.scene_runner.started == ["after"])
+                self.runner.notify("outgoing_fax", number)
+                self.scene_runner.release.set()
+                await self.runner._task
+                self.assertEqual(self.scene_runner.started, ["after"])
+
+    def test_fax_number_validation_rejects_empty_invalid_and_duplicate_numbers(self):
+        for numbers in ([], [{"number": ""}], [{"number": "12x"}],
+                        [{"number": "123"}, {"number": "123"}]):
+            with self.subTest(numbers=numbers), self.assertRaises(ValueError):
+                validate_cues([{"id": "fax", "type": "outgoing_fax", "numbers": numbers}], SceneRunner, {})
 
     async def test_stop_before_task_runs_removes_uploaded_assets(self):
         await self.runner.start([cue("one")], Path(self.temp.name), self.report)
