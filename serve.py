@@ -321,7 +321,7 @@ async def handler(websocket):
 
 
 AGI_HOST = "127.0.0.1"
-AGI_PORT = 4573
+AGI_PORT = int(os.environ.get("ANTS_AGI_PORT", "4574"))
 AGI_BIND_ATTEMPTS = 30
 AGI_BIND_RETRY_SECONDS = 2
 

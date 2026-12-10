@@ -108,7 +108,7 @@ light pins. Fax and phone cues need a dedicated Asterisk dialplan:
 2. Set the fax endpoint's Asterisk context to `ants-cues`. This routes its
    dialled numbers to the cue service instead of the legacy call handling.
 3. Ensure Asterisk has `res_fax`, a fax technology provider, and fax detection
-   support. The server exposes a FastAGI listener on localhost port 4573.
+   support. The server exposes a FastAGI listener on localhost port 4574.
    The endpoint must use PJSIP and match `ASTERISK_FAX_ENDPOINT_ID`.
 
 The dialplan notifies the cue service as soon as the number is dialled, then
