@@ -3,6 +3,7 @@
 """WebSocket server for scene playback and fax-time recalculation."""
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -319,15 +320,40 @@ async def handler(websocket):
             )
 
 
+AGI_HOST = "127.0.0.1"
+AGI_PORT = 4573
+AGI_BIND_ATTEMPTS = 30
+AGI_BIND_RETRY_SECONDS = 2
+
+
+async def start_agi_server():
+    # At boot another service (e.g. FreePBX) may briefly hold the port.
+    for attempt in range(1, AGI_BIND_ATTEMPTS + 1):
+        try:
+            return await asyncio.start_server(
+                lambda reader, writer: handle_agi(
+                    reader, writer, cue_runner, fax_controller.endpoint_id, fax_scan
+                ),
+                AGI_HOST,
+                AGI_PORT,
+                reuse_address=True,
+            )
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or attempt == AGI_BIND_ATTEMPTS:
+                raise
+            LOGGER.warning(
+                "AGI port %s in use (attempt %s/%s); retrying in %ss.",
+                AGI_PORT,
+                attempt,
+                AGI_BIND_ATTEMPTS,
+                AGI_BIND_RETRY_SECONDS,
+            )
+            await asyncio.sleep(AGI_BIND_RETRY_SECONDS)
+
+
 async def main():
     try:
-        agi = await asyncio.start_server(
-            lambda reader, writer: handle_agi(
-                reader, writer, cue_runner, fax_controller.endpoint_id, fax_scan
-            ),
-            "127.0.0.1",
-            4573,
-        )
+        agi = await start_agi_server()
         async with agi:
             async with serve(handler, "", 8765, max_size=MAX_FILE_SIZE):
                 await asyncio.Future()
