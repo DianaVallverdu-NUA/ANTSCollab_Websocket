@@ -68,16 +68,10 @@ class FaxScan:
                 return
             if not target.is_file() or not 0 < target.stat().st_size <= MAX_SCAN_SIZE:
                 raise ValueError("The received fax is missing or too large.")
-            process = await asyncio.create_subprocess_exec(
-                "tiff2pdf", str(target),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            pdf, error = await process.communicate()
-            if process.returncode:
-                raise RuntimeError(f"Could not convert the scan to PDF: {error.decode(errors='replace').strip()}")
-            if not pdf.startswith(b"%PDF-") or len(pdf) > MAX_SCAN_SIZE:
-                raise ValueError("The converted scan is invalid or too large.")
-            result = base64.b64encode(pdf).decode("ascii")
+            tiff = await asyncio.to_thread(target.read_bytes)
+            if tiff[:4] not in (b"II*\x00", b"MM\x00*"):
+                raise ValueError("The received fax is not a valid TIFF file.")
+            result = base64.b64encode(tiff).decode("ascii")
         except Exception as error:
             LOGGER.exception("Fax scan failed.")
             if pending and not pending["future"].done():

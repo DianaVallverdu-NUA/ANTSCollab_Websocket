@@ -1,8 +1,7 @@
 import asyncio
 import base64
 import json
-import re
-import shutil
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -133,38 +132,30 @@ class FaxScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(numbers, ["1"])
         self.assertEqual(writer.data, b"")
 
-    @unittest.skipUnless(shutil.which("gs") and shutil.which("tiff2pdf"), "Ghostscript and tiff2pdf required")
-    async def test_ready_receive_convert_and_send_multipage_pdf(self):
+    async def test_ready_receive_and_send_tiff(self):
         scan = FaxScan()
         socket = ScanSocket()
         cue = SimpleNamespace(_task=None)
         scene = SimpleNamespace(_scene_task=None)
         request = {"requestId": str(uuid.uuid4())}
-        with patch.object(serve, "fax_scan", scan), patch.object(serve, "cue_runner", cue), \
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(serve, "fax_scan", scan), patch.object(serve, "cue_runner", cue), \
              patch.object(serve, "scene_runner", scene), \
-             patch.object(fax_scan, "SCAN_DIR", Path("/tmp")):
+             patch.object(fax_scan, "SCAN_DIR", Path(directory)):
             task = asyncio.create_task(serve._handle_scan(socket, request))
             await asyncio.sleep(0)
             self.assertEqual(socket.messages[0]["type"], "scan_ready")
             token = scan.claim("1")
-            target = fax_scan.SCAN_DIR / f"ants-scan-{token}.tif"
+            target = Path(directory) / f"ants-scan-{token}.tif"
+            tiff = b"II*\x00" + b"fax-data"
             try:
-                process = await asyncio.create_subprocess_exec(
-                    "gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=tiffg4",
-                    f"-sOutputFile={target}", "-",
-                    stdin=asyncio.subprocess.PIPE,
-                )
-                await process.communicate(b"%!PS\nshowpage\nshowpage\n")
-                self.assertEqual(process.returncode, 0)
+                target.write_bytes(tiff)
                 await scan.finish(token, "SUCCESS")
                 await task
                 self.assertEqual(socket.messages[1]["type"], "scan_complete")
-                pdf = base64.b64decode(socket.messages[1]["pdf"])
-                self.assertTrue(pdf.startswith(b"%PDF-"))
-                self.assertEqual(len(re.findall(rb"/Type\s*/Page\b", pdf)), 2)
+                self.assertEqual(base64.b64decode(socket.messages[1]["tiff"]), tiff)
                 self.assertFalse(target.exists())
             finally:
-                target.unlink(missing_ok=True)
                 if not task.done():
                     socket.closed.set()
                     await task

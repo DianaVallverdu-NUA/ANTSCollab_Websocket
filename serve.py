@@ -15,6 +15,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from cue_runner import CueRunner, handle_agi, validate_cues
+import fax_scan as fax_scan_module
 from fax_scan import FaxScan
 from scene_runner import FaxController, SceneRunner
 
@@ -270,11 +271,11 @@ async def _handle_scan(websocket, message):
         done, _ = await asyncio.wait((future, closed), return_when=asyncio.FIRST_COMPLETED)
         if future in done:
             try:
-                pdf = future.result()
+                tiff = future.result()
             except (RuntimeError, ValueError, TimeoutError, OSError) as error:
                 await _send_json(websocket, {"type": "error", "requestId": request_id, "error": str(error)})
             else:
-                await _send_json(websocket, {"type": "scan_complete", "requestId": request_id, "pdf": pdf})
+                await _send_json(websocket, {"type": "scan_complete", "requestId": request_id, "tiff": tiff})
     finally:
         fax_scan.cancel(token)
         closed.cancel()
@@ -364,7 +365,16 @@ async def start_agi_server():
             await asyncio.sleep(AGI_BIND_RETRY_SECONDS)
 
 
+def check_system_dependencies():
+    if not fax_scan_module.SCAN_DIR.is_dir():
+        LOGGER.warning(
+            "Fax scan directory %s does not exist; see the README to create it.",
+            fax_scan_module.SCAN_DIR,
+        )
+
+
 async def main():
+    check_system_dependencies()
     try:
         agi = await start_agi_server()
         async with agi:

@@ -127,17 +127,15 @@ answers calls rather than routing them to an external telephone network.
 
 ## Scanning into BernaGUI
 
-Install `tiff2pdf` (on Debian/Raspberry Pi OS, package `libtiff-tools`) and
-install and reload the current `asterisk-cues.conf`. Run the WebSocket server
+Install and reload the current `asterisk-cues.conf`. Run the WebSocket server
 as the Asterisk user or as root so it can read and remove received TIFF files
 from `/var/spool/ants-scans`. Copy the updated WebSocket project (including `fax_scan.py`) to
 Berna and restart the running server there; updating BernaGUI alone is not
 enough. An "Unsupported WebSocket command" error means the server handling the
 connection does not support the scan command. In BernaGUI select
-**Add Action File > Fax (PDF) > Scan**, wait for the ready message, and send
-the fax to number **1**. The server receives it with Asterisk, converts the
-multi-page TIFF to PDF, and sends the PDF to the requesting GUI for its normal
-performance-folder import. Scans are limited to 100 MiB and time out after ten
+**Add Action File > Fax > Scan**, wait for the ready message, and send
+the fax to number **1**. The server receives it with Asterisk and sends the TIFF
+to the requesting GUI, which stores it in the performance folder as-is. Scans are limited to 100 MiB and time out after ten
 minutes. Only one scan is allowed; active cue/scene playback and fax-time
 recalculation prevent scanning, and new playback/recalculation is rejected
 until the scan finishes or is cancelled. If cancelled during reception, the
