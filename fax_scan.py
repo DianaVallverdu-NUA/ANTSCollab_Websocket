@@ -9,6 +9,8 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 MAX_SCAN_SIZE = 100 * 1024 * 1024
 SCAN_TIMEOUT = 10 * 60
+# Must match the ReceiveFAX path in asterisk-cues.conf.
+SCAN_DIR = Path("/var/spool/ants-scans")
 
 
 class FaxScan:
@@ -52,7 +54,7 @@ class FaxScan:
             token = str(uuid.UUID(token))
         except ValueError:
             raise ValueError("Invalid scan identifier.") from None
-        target = Path("/tmp") / f"ants-scan-{token}.tif"
+        target = SCAN_DIR / f"ants-scan-{token}.tif"
         pending = self.pending
         result = None
         try:
@@ -83,10 +85,11 @@ class FaxScan:
         finally:
             try:
                 target.unlink(missing_ok=True)
-            except OSError as error:
-                LOGGER.exception("Could not remove received fax.")
-                if pending and not pending["future"].done():
-                    pending["future"].set_exception(error)
+            except OSError:
+                LOGGER.warning(
+                    "Could not remove received fax %s; the server user may not own it.",
+                    target,
+                )
             if result is not None and pending and not pending["future"].done():
                 pending["future"].set_result(result)
             if self.pending is pending and pending and pending["token"] == token:

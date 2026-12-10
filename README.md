@@ -45,6 +45,10 @@ the server starts the scene and sends an acceptance message. The GUI does not
 wait for that response. Time-based audio, fax, and light actions are executed
 by the Raspberry Pi; blank actions only reserve timeline duration.
 
+To stop any running scene and loaded cues, send
+`{"type": "stop_scene", "requestId": "UUID"}`; the server replies with
+`{"type": "stop_scene", "requestId": "UUID", "status": "stopped"}`.
+
 ## Cues and triggers
 
 The GUI sends `load_cues` followed by the same binary asset frames as
@@ -113,7 +117,7 @@ light pins. Fax and phone cues need a dedicated Asterisk dialplan:
 
 The dialplan notifies the cue service as soon as the number is dialled, then
 answers the call and listens for fax CNG/T.38 for eight seconds.
-A detected fax is received into `/tmp` and notifies the cue service on
+A detected fax is received into `/var/spool/ants-scans` and notifies the cue service on
 hangup; otherwise the phone cue starts after the listening period. Replace
 the installed dialplan with the updated `asterisk-cues.conf` and reload it
 when upgrading. Test these
@@ -126,7 +130,7 @@ answers calls rather than routing them to an external telephone network.
 Install `tiff2pdf` (on Debian/Raspberry Pi OS, package `libtiff-tools`) and
 install and reload the current `asterisk-cues.conf`. Run the WebSocket server
 as the Asterisk user or as root so it can read and remove received TIFF files
-from `/tmp`. Copy the updated WebSocket project (including `fax_scan.py`) to
+from `/var/spool/ants-scans`. Copy the updated WebSocket project (including `fax_scan.py`) to
 Berna and restart the running server there; updating BernaGUI alone is not
 enough. An "Unsupported WebSocket command" error means the server handling the
 connection does not support the scan command. In BernaGUI select

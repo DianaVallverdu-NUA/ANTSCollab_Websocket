@@ -151,6 +151,17 @@ async def _handle_play_scene(websocket, message):
     )
 
 
+async def _handle_stop_playback(websocket, message):
+    request_id = _request_id(message.get("requestId"))
+    async with playback_lock:
+        await cue_runner.stop()
+        await scene_runner.stop()
+    await _send_json(
+        websocket,
+        {"type": "stop_scene", "requestId": request_id, "status": "stopped"},
+    )
+
+
 async def _handle_load_cues(websocket, message):
     request_id = _request_id(message.get("requestId"))
     descriptors = _asset_descriptors(message.get("assets"))
@@ -291,6 +302,8 @@ async def handler(websocket):
             command = message.get("type")
             if command == "play_scene":
                 await _handle_play_scene(websocket, message)
+            elif command == "stop_scene":
+                await _handle_stop_playback(websocket, message)
             elif command == "load_cues":
                 await _handle_load_cues(websocket, message)
             elif command == "recalculate_time":

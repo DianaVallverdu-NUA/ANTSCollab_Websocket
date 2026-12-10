@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import fax_scan
 import serve
 from cue_runner import handle_agi
 from fax_scan import FaxScan
@@ -140,12 +141,13 @@ class FaxScanTests(unittest.IsolatedAsyncioTestCase):
         scene = SimpleNamespace(_scene_task=None)
         request = {"requestId": str(uuid.uuid4())}
         with patch.object(serve, "fax_scan", scan), patch.object(serve, "cue_runner", cue), \
-             patch.object(serve, "scene_runner", scene):
+             patch.object(serve, "scene_runner", scene), \
+             patch.object(fax_scan, "SCAN_DIR", Path("/tmp")):
             task = asyncio.create_task(serve._handle_scan(socket, request))
             await asyncio.sleep(0)
             self.assertEqual(socket.messages[0]["type"], "scan_ready")
             token = scan.claim("1")
-            target = Path("/tmp") / f"ants-scan-{token}.tif"
+            target = fax_scan.SCAN_DIR / f"ants-scan-{token}.tif"
             try:
                 process = await asyncio.create_subprocess_exec(
                     "gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=tiffg4",
