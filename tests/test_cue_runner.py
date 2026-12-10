@@ -40,6 +40,22 @@ class FakeSceneRunner:
 
 
 class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recording_references_resolve_for_background_fax_and_phone(self):
+        ref = "recording:12345678-1234-1234-1234-123456789abc"
+        sound = {"file": ref, "durationMS": 5000}
+        cues = validate_cues([
+            {"id": "bg", "type": "background_sound", "backgroundSound": ref},
+            cue("scene"),
+            {"id": "end", "type": "background_end", "backgroundOwner": "bg"},
+            {"id": "fax", "type": "outgoing_fax", "numbers": [{"number": "1"}], "speakerSound": sound},
+            {"id": "phone", "type": "outgoing_phone_call", "numbers": [{"number": "2", "sound": sound}],
+             "steps": [{"type": "play", "sound": sound}]},
+        ], SceneRunner, {})
+        self.assertEqual(cues[0]["backgroundSound"], ref)
+        self.assertEqual(cues[3]["speakerSound"]["file"], ref)
+        self.assertEqual(cues[4]["trigger"]["numbers"]["2"][0]["file"], ref)
+        self.assertEqual(cues[4]["trigger"]["steps"][0]["file"], ref)
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.scene_runner = FakeSceneRunner()
@@ -52,6 +68,137 @@ class CueRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def report(self, status, error):
         self.reports.append((status, error))
+
+    async def test_conditional_runs_only_selected_branch_then_continues(self):
+        for number in ("1", "2"):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as directory:
+                self.scene_runner.started.clear()
+                self.reports.clear()
+                cues = validate_cues([
+                    {"id": "fax", "type": "outgoing_fax", "numbers": [{"number": "1"}, {"number": "2"}]},
+                    {"id": "choice", "label": "Choice", "type": "conditional", "sourceCueId": "fax", "branchNumbers": ["1", "2"]},
+                    {**cue("one"), "conditions": [{"cueId": "choice", "number": "1"}]},
+                    {**cue("two"), "conditions": [{"cueId": "choice", "number": "2"}]},
+                    cue("after"),
+                ], SceneRunner, {})
+                await self.runner.start(cues, Path(directory), self.report)
+                self.runner.notify("outgoing_fax", number)
+                expected = "one" if number == "1" else "two"
+                await self.wait_for(lambda: self.scene_runner.started == [expected])
+                self.scene_runner.release.set()
+                await self.wait_for(lambda: self.scene_runner.started == [expected, "after"])
+                self.scene_runner.release.set()
+                await asyncio.wait_for(self.runner._task, 1)
+                self.assertEqual(self.reports, [("completed", None)])
+
+    async def test_conditional_missing_value_and_branch_report_errors(self):
+        for test_number, expected in ((None, "No dialled number"), ("2", "No branch")):
+            with self.subTest(number=test_number), tempfile.TemporaryDirectory() as directory:
+                self.reports.clear()
+                cues = validate_cues([
+                    {"id": "choice", "label": "Choice", "type": "conditional", "sourceCueId": "fax",
+                     "branchNumbers": ["1"], "testNumber": test_number},
+                    {**cue("one"), "conditions": [{"cueId": "choice", "number": "1"}]},
+                ], SceneRunner, {})
+                await self.runner.start(cues, Path(directory), self.report, test=True)
+                await asyncio.wait_for(self.runner._task, 1)
+                self.assertEqual(self.reports[0][0], "error")
+                self.assertIn(expected, self.reports[0][1])
+
+    async def test_conditional_test_number_is_local_to_test_run(self):
+        cues = validate_cues([
+            {"id": "choice", "label": "Choice", "type": "conditional", "sourceCueId": "fax",
+             "branchNumbers": ["1"], "testNumber": "1"},
+            {**cue("one"), "conditions": [{"cueId": "choice", "number": "1"}]},
+        ], SceneRunner, {})
+        with tempfile.TemporaryDirectory() as directory:
+            await self.runner.start(cues, Path(directory), self.report, test=True)
+            await self.wait_for(lambda: self.scene_runner.started == ["one"])
+            self.scene_runner.release.set()
+            await asyncio.wait_for(self.runner._task, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            self.reports.clear()
+            await self.runner.start(cues, Path(directory), self.report)
+            await asyncio.wait_for(self.runner._task, 1)
+            self.assertIn("No dialled number", self.reports[0][1])
+
+    def test_conditional_rejects_invalid_membership(self):
+        with self.assertRaisesRegex(ValueError, "branch membership"):
+            validate_cues([{**cue("one"), "conditions": [{"cueId": "missing", "number": "1"}]}], SceneRunner, {})
+
+    async def test_conditional_branch_keeps_background_scope_and_arms_easter_egg(self):
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        branch = [{"cueId": "choice", "number": "1"}]
+        cues = validate_cues([
+            {"id": "fax", "type": "outgoing_fax", "number": "1"},
+            {"id": "choice", "label": "Choice", "type": "conditional", "sourceCueId": "fax", "branchNumbers": ["1", "2"]},
+            {"id": "bg", "type": "background_sound", "backgroundSound": "sound", "conditions": branch},
+            {**cue("scene"), "conditions": branch},
+            {**cue("egg", {"type": "outgoing_fax", "value": "77"}, "easter_egg"), "conditions": branch},
+            {"id": "end:bg", "type": "background_end", "backgroundOwner": "bg", "conditions": branch},
+            {**cue("skipped"), "conditions": [{"cueId": "choice", "number": "2"}]},
+            cue("after"),
+        ], SceneRunner, {"sound": sound})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        self.runner.notify("outgoing_fax", "1")
+        await self.wait_for(lambda: self.scene_runner.started == ["scene"])
+        await self.wait_for(lambda: ("start", "bg") in self.scene_runner.background_events)
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["scene", "after"])
+        self.assertIn(("stop", "bg"), self.scene_runner.background_events)
+        self.runner.notify("outgoing_fax", "77")
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["scene", "after", "egg"])
+        self.scene_runner.release.set()
+        await self.runner.stop()
+
+    async def test_phone_number_is_recorded_after_script_and_selects_branch(self):
+        from unittest.mock import AsyncMock, Mock
+        sound = Path(self.temp.name) / "sound.wav"
+        sound.touch()
+        cues = validate_cues([
+            {"id": "phone", "type": "outgoing_phone_call", "numbers": [{"number": "1"}, {"number": "2"}],
+             "steps": [{"type": "play", "sound": {"file": "sound"}}]},
+            {"id": "choice", "label": "Choice", "type": "conditional", "sourceCueId": "phone", "branchNumbers": ["2"]},
+            {**cue("matched"), "conditions": [{"cueId": "choice", "number": "2"}]},
+        ], SceneRunner, {"sound": sound})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def script(_channel, _steps):
+            entered.set()
+            await release.wait()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"agi_channel: PJSIP/1000-1\nagi_arg_1: outgoing_phone_call\nagi_arg_2: 2\n\n")
+        writer = Mock()
+        writer.wait_closed = AsyncMock()
+        with patch("cue_runner.run_phone_script", script):
+            task = asyncio.create_task(handle_agi(reader, writer, self.runner, "1000"))
+            await entered.wait()
+            self.assertEqual(self.scene_runner.started, [])
+            release.set()
+            await task
+            await self.wait_for(lambda: self.scene_runner.started == ["matched"])
+        self.scene_runner.release.set()
+        await asyncio.wait_for(self.runner._task, 1)
+
+    async def test_nested_conditional_skips_unselected_branch_and_continues(self):
+        cues = validate_cues([
+            {"id": "fax", "type": "outgoing_fax", "number": "1"},
+            {"id": "outer", "label": "Outer", "type": "conditional", "sourceCueId": "fax", "branchNumbers": ["1", "2"]},
+            {"id": "inner", "label": "Inner", "type": "conditional", "sourceCueId": "fax", "branchNumbers": ["1"],
+             "conditions": [{"cueId": "outer", "number": "1"}]},
+            {**cue("nested"), "conditions": [{"cueId": "outer", "number": "1"}, {"cueId": "inner", "number": "1"}]},
+            {**cue("skipped"), "conditions": [{"cueId": "outer", "number": "2"}]},
+            cue("after"),
+        ], SceneRunner, {})
+        await self.runner.start(cues, Path(self.temp.name), self.report)
+        self.runner.notify("outgoing_fax", "1")
+        await self.wait_for(lambda: self.scene_runner.started == ["nested"])
+        self.scene_runner.release.set()
+        await self.wait_for(lambda: self.scene_runner.started == ["nested", "after"])
+        self.scene_runner.release.set()
+        await asyncio.wait_for(self.runner._task, 1)
 
     async def test_nested_background_restores_outer_and_easter_egg_stays_armed(self):
         sound = Path(self.temp.name) / "sound.wav"

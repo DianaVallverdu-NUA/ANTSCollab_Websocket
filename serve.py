@@ -14,6 +14,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from cue_runner import CueRunner, handle_agi, validate_cues
+from fax_scan import FaxScan
 from scene_runner import FaxController, SceneRunner
 
 logging.basicConfig(level=logging.INFO)
@@ -37,6 +38,8 @@ fax_controller = FaxController()
 scene_runner = SceneRunner(fax_controller)
 cue_runner = CueRunner(scene_runner)
 playback_lock = asyncio.Lock()
+fax_scan = FaxScan()
+recalculations_active = 0
 
 
 def _request_id(value):
@@ -120,12 +123,23 @@ async def _handle_play_scene(websocket, message):
     descriptors = _asset_descriptors(message.get("assets"))
     request_dir = UPLOAD_DIR / request_id
 
+    async def report(status, error):
+        try:
+            await _send_json(websocket, {
+                "type": "scene_status", "requestId": request_id,
+                "status": status, "error": error,
+            })
+        except ConnectionClosed:
+            LOGGER.warning("Scene status could not be delivered: GUI disconnected.")
+
     try:
         assets = await _receive_scene_assets(websocket, request_dir, descriptors)
         runnable_scene = scene_runner.resolve_scene_assets(scene, assets)
         async with playback_lock:
+            if fax_scan.pending is not None:
+                raise ValueError("Cancel or finish the fax scan before starting playback.")
             await cue_runner.stop()
-            await scene_runner.play(runnable_scene, request_dir)
+            await scene_runner.play(runnable_scene, request_dir, report)
     except Exception:
         shutil.rmtree(request_dir, ignore_errors=True)
         raise
@@ -159,6 +173,8 @@ async def _handle_load_cues(websocket, message):
                 LOGGER.warning("Cue status could not be delivered: GUI disconnected.")
 
         async with playback_lock:
+            if fax_scan.pending is not None:
+                raise ValueError("Cancel or finish the fax scan before starting playback.")
             await cue_runner.start(cues, request_dir, report, test)
     except Exception:
         shutil.rmtree(request_dir, ignore_errors=True)
@@ -169,6 +185,7 @@ async def _handle_load_cues(websocket, message):
 
 
 async def _handle_recalculate_time(websocket, message):
+    global recalculations_active
     request_id = _request_id(message.get("requestId"))
     filename = _safe_filename(message.get("filename"), {".tif", ".tiff"})
     size = message.get("size")
@@ -182,6 +199,10 @@ async def _handle_recalculate_time(websocket, message):
 
     request_dir = UPLOAD_DIR / request_id
     fax_path = request_dir / f"fax-{request_id}{Path(filename).suffix.lower()}"
+    async with playback_lock:
+        if fax_scan.pending is not None:
+            raise ValueError("Cancel or finish the fax scan before recalculating fax time.")
+        recalculations_active += 1
     try:
         await _receive_binary(
             websocket,
@@ -220,7 +241,32 @@ async def _handle_recalculate_time(websocket, message):
             },
         )
     finally:
+        recalculations_active -= 1
         shutil.rmtree(request_dir, ignore_errors=True)
+
+
+async def _handle_scan(websocket, message):
+    request_id = _request_id(message.get("requestId"))
+    async with playback_lock:
+        tasks = (cue_runner._task, scene_runner._scene_task)
+        if any(task is not None and not task.done() for task in tasks) or recalculations_active:
+            raise ValueError("Stop playback and fax recalculation before scanning.")
+        token, future = fax_scan.start()
+    closed = asyncio.create_task(websocket.wait_closed())
+    try:
+        await _send_json(websocket, {"type": "scan_ready", "requestId": request_id})
+        done, _ = await asyncio.wait((future, closed), return_when=asyncio.FIRST_COMPLETED)
+        if future in done:
+            try:
+                pdf = future.result()
+            except (RuntimeError, ValueError, TimeoutError, OSError) as error:
+                await _send_json(websocket, {"type": "error", "requestId": request_id, "error": str(error)})
+            else:
+                await _send_json(websocket, {"type": "scan_complete", "requestId": request_id, "pdf": pdf})
+    finally:
+        fax_scan.cancel(token)
+        closed.cancel()
+        await asyncio.gather(closed, return_exceptions=True)
 
 
 async def handler(websocket):
@@ -248,6 +294,8 @@ async def handler(websocket):
                 await _handle_load_cues(websocket, message)
             elif command == "recalculate_time":
                 await _handle_recalculate_time(websocket, message)
+            elif command == "scan_fax":
+                await _handle_scan(websocket, message)
             else:
                 raise ValueError("Unsupported WebSocket command.")
         except (json.JSONDecodeError, ValueError) as error:
@@ -275,7 +323,7 @@ async def main():
     try:
         agi = await asyncio.start_server(
             lambda reader, writer: handle_agi(
-                reader, writer, cue_runner, fax_controller.endpoint_id
+                reader, writer, cue_runner, fax_controller.endpoint_id, fax_scan
             ),
             "127.0.0.1",
             4573,

@@ -9,6 +9,49 @@ from scene_runner import SceneRunner
 
 
 class SceneRunnerTests(unittest.TestCase):
+    def test_recording_scene_audio_uses_latest_file_without_looping(self):
+        async def run():
+            from unittest.mock import AsyncMock, patch
+            ref = "recording:12345678-1234-1234-1234-123456789abc"
+            with tempfile.TemporaryDirectory() as directory:
+                recording = Path(directory) / "12345678-1234-1234-1234-123456789abc.wav"
+                recording.write_bytes(b"first")
+                runner = SceneRunner(Mock())
+                process = Mock(returncode=0)
+                process.wait = AsyncMock(return_value=0)
+                with patch("phone_call.recordings_dir", return_value=Path(directory)), \
+                     patch("scene_runner.shutil.which", return_value="/usr/bin/vlc"), \
+                     patch("scene_runner.asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=process) as start:
+                    await runner._play_audio({"file": ref, "durationMS": 30000})
+                    args = start.call_args.args
+                    self.assertEqual(args[-1], str(recording))
+                    self.assertNotIn("--loop", args)
+                    recording.write_bytes(b"new")
+                    await runner._play_audio({"file": ref, "durationMS": 30000})
+                    self.assertEqual(recording.read_bytes(), b"new")
+        asyncio.run(run())
+
+    def test_missing_recording_stops_scene_and_reports_error(self):
+        async def run():
+            ref = "recording:12345678-1234-1234-1234-123456789abc"
+            scene = {"tracks": [{"actions": [
+                {"id": "missing", "type": "audio", "file": ref, "startTime": 0, "durationMS": 10000},
+                {"id": "later", "type": "blank", "file": "", "startTime": 5000, "durationMS": 0},
+            ]}], "durationMS": 10000}
+            runner = SceneRunner(Mock())
+            calls = []
+            async def report(status, error):
+                calls.append((status, error))
+            runnable = runner.resolve_scene_assets(scene, {})
+            with tempfile.TemporaryDirectory() as directory:
+                from unittest.mock import patch
+                with patch("phone_call.recordings_dir", return_value=Path(directory)):
+                    await runner.play(runnable, None, report)
+                    await asyncio.wait_for(runner._scene_task, timeout=1)
+            self.assertEqual(calls[0][0], "error")
+            self.assertIn("No audience recording", calls[0][1])
+        asyncio.run(run())
+
     def test_constant_and_pulsing_background_apply_brightness(self):
         async def run():
             with tempfile.TemporaryDirectory() as directory:

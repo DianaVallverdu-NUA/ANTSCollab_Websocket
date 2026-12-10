@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from phone_call import AgiChannel, CallEnded, resolve_phone_steps, run_phone_script
+from phone_call import AgiChannel, CallEnded, RECORDING_REFERENCE, playback_path, resolve_phone_steps, run_phone_script
 
 
 LOGGER = logging.getLogger(__name__)
@@ -260,6 +260,8 @@ class SceneRunner:
                     action["steps"] = resolve_phone_steps(action.get("steps"), assets)
                     continue
                 asset_id = action.get("file")
+                if action_type == "audio" and isinstance(asset_id, str) and RECORDING_REFERENCE.fullmatch(asset_id):
+                    continue
                 if not isinstance(asset_id, str) or asset_id not in assets:
                     raise ValueError("A scene action references a missing asset.")
                 asset_path = Path(assets[asset_id])
@@ -299,9 +301,22 @@ class SceneRunner:
         runnable_scene["durationMS"] = computed_duration
         return runnable_scene
 
-    async def play(self, scene, asset_dir):
+    async def play(self, scene, asset_dir, report=None):
         await self.stop()
-        self._scene_task = asyncio.create_task(self.run_scene(scene, asset_dir))
+        async def run():
+            try:
+                await self.run_scene(scene, asset_dir)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if report:
+                    await report("error", str(error))
+                else:
+                    LOGGER.exception("Scene playback failed.")
+            else:
+                if report:
+                    await report("completed", None)
+        self._scene_task = asyncio.create_task(run())
 
     async def stop(self):
         task = self._scene_task
@@ -314,6 +329,7 @@ class SceneRunner:
         action_tasks = set()
         fax_tasks = set()
         action_errors = []
+        action_failed = asyncio.Event()
 
         def action_finished(task):
             action_tasks.discard(task)
@@ -321,15 +337,25 @@ class SceneRunner:
                 error = task.exception()
                 if error is not None:
                     action_errors.append(error)
+                    action_failed.set()
 
         async def run_scene_action(action):
             try:
-                await self.run_action(action, asset_dir is None)
+                await self.run_action(action, True)
             finally:
                 if after_action is not None:
                     await after_action(action)
 
         try:
+            async def wait_or_fail(seconds):
+                if seconds > 0:
+                    try:
+                        await asyncio.wait_for(action_failed.wait(), timeout=seconds)
+                    except asyncio.TimeoutError:
+                        pass
+                if action_errors:
+                    raise RuntimeError(f"Scene action failed: {action_errors[0]}")
+
             actions = [
                 action
                 for track in scene["tracks"]
@@ -340,8 +366,7 @@ class SceneRunner:
             start = loop.time()
             for action in actions:
                 wait_seconds = start + action["startTime"] / 1000 - loop.time()
-                if wait_seconds > 0:
-                    await asyncio.sleep(wait_seconds)
+                await wait_or_fail(wait_seconds)
                 if before_action is not None:
                     await before_action(action)
                 task = asyncio.create_task(run_scene_action(action))
@@ -353,8 +378,7 @@ class SceneRunner:
 
             scene_duration = scene.get("durationMS", 0)
             remaining = start + scene_duration / 1000 - loop.time()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+            await wait_or_fail(remaining)
             if fax_tasks:
                 await asyncio.gather(*tuple(fax_tasks), return_exceptions=True)
             if action_errors:
@@ -363,8 +387,7 @@ class SceneRunner:
             raise
         except Exception:
             LOGGER.exception("Scene playback failed.")
-            if asset_dir is None:
-                raise
+            raise
         finally:
             for task in tuple(action_tasks):
                 task.cancel()
@@ -394,6 +417,7 @@ class SceneRunner:
                 raise
 
     async def _play_audio(self, action, persistent=False):
+        sound_path = playback_path(action["file"])
         executable = shutil.which("cvlc") or shutil.which("vlc")
         if not executable:
             raise RuntimeError("VLC is not installed or available.")
@@ -401,7 +425,7 @@ class SceneRunner:
         command = [executable, "--intf", "dummy", "--no-video", "--play-and-exit"]
         if persistent or action.get("repeat") or action.get("loops"):
             command.append("--loop")
-        command.append(action["file"])
+        command.append(sound_path)
         process = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.DEVNULL,

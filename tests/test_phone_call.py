@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from phone_call import AgiChannel, CallEnded, resolve_phone_steps, run_phone_script
+from phone_call import AgiChannel, CallEnded, playback_path, resolve_phone_steps, run_phone_script
 from scene_runner import SceneRunner
 
 
@@ -110,6 +110,54 @@ class ScriptTests(unittest.TestCase):
     def test_record_step(self):
         log = self.run_script([], [{"type": "record", "prompt": None, "max_seconds": 7}])
         self.assertEqual(log, [("record", "call", 7)])
+
+    def test_recording_is_replaced_atomically_and_can_be_played(self):
+        recording_id = "12345678-1234-1234-1234-123456789abc"
+        ref = f"recording:{recording_id}"
+        class RecordingChannel(FakeChannel):
+            async def record(self, path, seconds):
+                Path(f"{path}.wav").write_bytes(b"wave" * 20)
+            async def stream(self, path, digits=""):
+                self.log.append(Path(path).read_bytes())
+
+        with tempfile.TemporaryDirectory() as directory:
+            channel = RecordingChannel([])
+            with self.assertRaisesRegex(RuntimeError, "No audience recording"):
+                playback_path(ref, directory)
+            steps = resolve_phone_steps([
+                {"type": "record", "recordingId": recording_id, "maxSeconds": 7},
+                {"type": "play", "sound": snd(ref)},
+            ], {})
+            asyncio.run(run_phone_script(channel, steps, directory))
+            self.assertEqual(channel.log, [b"wave" * 20])
+            self.assertEqual(Path(playback_path(ref, directory)).read_bytes(), b"wave" * 20)
+
+            class FailedRecording(RecordingChannel):
+                async def record(self, path, seconds):
+                    Path(f"{path}.wav").write_bytes(b"short")
+                    raise RuntimeError("record failed")
+            with self.assertRaisesRegex(RuntimeError, "record failed"):
+                asyncio.run(run_phone_script(FailedRecording([]), steps[:1], directory))
+            self.assertEqual(Path(playback_path(ref, directory)).read_bytes(), b"wave" * 20)
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+    def test_recording_step_captures_audio_on_hangup(self):
+        recording_id = "12345678-1234-1234-1234-123456789abc"
+        class HangupChannel(FakeChannel):
+            async def record(self, path, seconds):
+                Path(f"{path}.wav").write_bytes(b"wave" * 20)
+                raise CallEnded
+        with tempfile.TemporaryDirectory() as directory:
+            steps = resolve_phone_steps([{"type": "record", "recordingId": recording_id, "maxSeconds": 7}], {})
+            with self.assertRaises(CallEnded):
+                asyncio.run(run_phone_script(HangupChannel([]), steps, directory))
+            self.assertTrue(Path(playback_path(f"recording:{recording_id}", directory)).is_file())
+
+    def test_recording_reference_rejects_traversal(self):
+        with self.assertRaises(ValueError):
+            resolve_phone_steps([{"type": "record", "recordingId": "../escape", "maxSeconds": 7}], {})
+        with self.assertRaises(ValueError):
+            playback_path("recording:../../escape")
 
     def test_hangup_stops_script(self):
         class Hangup(FakeChannel):

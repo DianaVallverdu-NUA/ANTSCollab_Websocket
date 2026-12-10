@@ -50,7 +50,8 @@ by the Raspberry Pi; blank actions only reserve timeline duration.
 The GUI sends `load_cues` followed by the same binary asset frames as
 `play_scene`. Each cue contains its saved scene and either a complete trigger
 or `null`, plus a `type` of `sequential`, `outgoing_phone_call`, `outgoing_fax`,
-`easter_egg`, `background_sound`, `background_light`, or `background_end` (omitted means
+`easter_egg`, `background_sound`, `background_light`, `background_end`, or
+`conditional` (omitted means
 sequential). The server validates every scene before accepting the upload.
 Testing a cue uses the same command with the selected cue and its descendants
 in depth-first order and `test: true`; Easter Egg tests fire only once.
@@ -67,7 +68,20 @@ Triggers received before a cue is armed are ignored.
 Phone and fax cues wait for the audience to dial their configured number.
 Phone scripts finish (or the caller hangs up) before the next cue starts.
 Fax cues accept multiple dialled numbers and advance after fax reception ends
-on any one of them. Older single-number cues remain supported.
+on any one of them. An optional `speakerSound` contains an uploaded `file`
+asset ID and its `durationMS`; it plays on the Pi's speakers when a configured
+number is dialled, independently of fax completion. Older single-number cues
+remain supported.
+
+Conditional cues use `sourceCueId` to reference an earlier outgoing phone or
+fax cue, and `branchNumbers` lists the configured dialled-number branches.
+Their descendant runnable cues carry `conditions` entries with the conditional
+cue ID and branch number. The runner records the actual number when the
+source completes, executes only matching descendants, and resumes after the
+conditional. Missing recorded numbers or matching branches report a playback
+error. Records are cleared on every new playback. A `testNumber` on a
+conditional is used only when `test: true`, allowing the GUI to test a
+conditional subtree without rerunning its source.
 
 Scoped backgrounds carry a `backgroundSound` or `backgroundLight` asset ID,
 and must be followed by at least one child and a matching `background_end`
@@ -97,7 +111,8 @@ light pins. Fax and phone cues need a dedicated Asterisk dialplan:
    support. The server exposes a FastAGI listener on localhost port 4573.
    The endpoint must use PJSIP and match `ASTERISK_FAX_ENDPOINT_ID`.
 
-The dialplan answers the call and listens for fax CNG/T.38 for eight seconds.
+The dialplan notifies the cue service as soon as the number is dialled, then
+answers the call and listens for fax CNG/T.38 for eight seconds.
 A detected fax is received into `/tmp` and notifies the cue service on
 hangup; otherwise the phone cue starts after the listening period. Replace
 the installed dialplan with the updated `asterisk-cues.conf` and reload it
@@ -105,6 +120,25 @@ when upgrading. Test these
 settings with the actual ATA and fax machine; a fax that starts signalling
 after the listening window will be classified as a phone call. This dialplan
 answers calls rather than routing them to an external telephone network.
+
+## Scanning into BernaGUI
+
+Install `tiff2pdf` (on Debian/Raspberry Pi OS, package `libtiff-tools`) and
+install and reload the current `asterisk-cues.conf`. Run the WebSocket server
+as the Asterisk user or as root so it can read and remove received TIFF files
+from `/tmp`. Copy the updated WebSocket project (including `fax_scan.py`) to
+Berna and restart the running server there; updating BernaGUI alone is not
+enough. An "Unsupported WebSocket command" error means the server handling the
+connection does not support the scan command. In BernaGUI select
+**Add Action File > Fax (PDF) > Scan**, wait for the ready message, and send
+the fax to number **1**. The server receives it with Asterisk, converts the
+multi-page TIFF to PDF, and sends the PDF to the requesting GUI for its normal
+performance-folder import. Scans are limited to 100 MiB and time out after ten
+minutes. Only one scan is allowed; active cue/scene playback and fax-time
+recalculation prevent scanning, and new playback/recalculation is rejected
+until the scan finishes or is cancelled. If cancelled during reception, the
+server waits for hangup (or timeout) before allowing playback. Number 1 keeps
+its normal cue behavior when no scan is armed.
 
 ## Phone call actions
 
@@ -121,6 +155,13 @@ Asterisk must be able to read the upload directory and write to the recordings
 directory, `/fax/recordings` (or `recordings` beside `serve.py`), which can be
 changed with `ANTS_RECORDINGS_DIR`. Not yet tested against real Asterisk
 hardware.
+
+New recording steps have stable IDs. Their most recent recordings are kept as
+`<step-id>.wav` in the recordings directory and can be referenced by phone
+sounds, scene audio actions, background sounds, and fax speaker sounds. The
+server resolves the recording when it is played, not when cues are loaded;
+missing recordings stop playback with an error. Asterisk must have write
+permission to this directory. The GUI and server must both be updated.
 
 ## Recalculate fax time
 

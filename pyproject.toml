@@ -11,4 +11,4 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["serve", "scene_runner"]
+py-modules = ["serve", "scene_runner", "cue_runner", "phone_call", "fax_scan"]

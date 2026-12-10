@@ -6,6 +6,7 @@ import math
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
@@ -15,6 +16,10 @@ INTERDIGIT_SECONDS = 3
 MENU_ATTEMPTS = 3
 MAX_STEPS = 50
 MAX_RECORD_SECONDS = 600
+RECORDING_REFERENCE = re.compile(
+    r"recording:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
 
 
 class CallEnded(Exception):
@@ -35,6 +40,8 @@ def _sound_id(sound, name, assets):
     if not isinstance(sound, dict) or not isinstance(sound.get("file"), str):
         raise ValueError(f"Phone call {name} needs a sound.")
     asset_id = sound["file"]
+    if RECORDING_REFERENCE.fullmatch(asset_id):
+        return asset_id
     if asset_id not in assets:
         raise ValueError("A phone call references a missing asset.")
     path = Path(assets[asset_id])
@@ -99,6 +106,12 @@ def resolve_phone_steps(steps, assets):
             if step["maxSeconds"] > MAX_RECORD_SECONDS:
                 raise ValueError("Recordings can be at most 10 minutes long.")
             prompt = step.get("prompt")
+            recording_id = step.get("recordingId")
+            if recording_id is not None and (
+                not isinstance(recording_id, str)
+                or not RECORDING_REFERENCE.fullmatch(f"recording:{recording_id}")
+            ):
+                raise ValueError("Invalid recording step ID.")
             resolved.append(
                 {
                     "type": "record",
@@ -106,6 +119,7 @@ def resolve_phone_steps(steps, assets):
                     if prompt
                     else None,
                     "max_seconds": step["maxSeconds"],
+                    "recording_id": recording_id,
                 }
             )
         else:
@@ -119,6 +133,19 @@ def recordings_dir():
     if configured:
         return Path(configured)
     return Path("/fax/recordings") if Path("/fax").is_dir() else Path(__file__).parent / "recordings"
+
+
+def playback_path(value, directory=None):
+    match = RECORDING_REFERENCE.fullmatch(value)
+    if not match:
+        if value.startswith("recording:"):
+            raise ValueError("Invalid recording reference.")
+        return value
+    directory = Path(directory) if directory is not None else recordings_dir()
+    path = directory / f"{match.group(1).lower()}.wav"
+    if not path.is_file():
+        raise RuntimeError(f"No audience recording is available for step {match.group(1)}.")
+    return str(path)
 
 
 class AgiChannel:
@@ -153,10 +180,10 @@ class AgiChannel:
         return chr(result) if result else None
 
     async def record(self, path, seconds):
-        _, line = await self.command(
+        result, line = await self.command(
             f'RECORD FILE "{path}" wav "#" {int(seconds * 1000)} 0 BEEP'
         )
-        if "hangup" in line.lower():
+        if result < 0 or "hangup" in line.lower():
             raise CallEnded
 
 
@@ -173,10 +200,10 @@ async def read_choice(channel, key, options):
         key += more
 
 
-async def stream_repeating(channel, path, repeat_key=None, digits=""):
+async def stream_repeating(channel, path, repeat_key=None, digits="", directory=None):
     accepted = "".join(set(digits + (repeat_key or "")))
     while True:
-        key = await channel.stream(path, accepted)
+        key = await channel.stream(playback_path(path, directory), accepted)
         if not repeat_key or key != repeat_key:
             return key
 
@@ -188,11 +215,11 @@ async def run_phone_script(channel, steps, directory=None, clock=time.time):
     for step in steps:
         repeat_key = step.get("repeat_key")
         if step["type"] == "play":
-            await stream_repeating(channel, step["file"], repeat_key)
+            await stream_repeating(channel, step["file"], repeat_key, directory=directory)
         elif step["type"] == "menu":
             for _ in range(MENU_ATTEMPTS):
                 while True:
-                    key = await stream_repeating(channel, step["prompt"], repeat_key, "".join(PHONE_DIGITS))
+                    key = await stream_repeating(channel, step["prompt"], repeat_key, "".join(PHONE_DIGITS), directory)
                     if key is None:
                         key = await channel.wait_digit(step["timeout"])
                     if not repeat_key or key != repeat_key:
@@ -201,14 +228,31 @@ async def run_phone_script(channel, steps, directory=None, clock=time.time):
                     continue
                 choice = await read_choice(channel, key, step["options"])
                 if choice is not None:
-                    await stream_repeating(channel, step["options"][choice], repeat_key)
+                    await stream_repeating(channel, step["options"][choice], repeat_key, directory=directory)
                     break
                 if step["invalid"]:
-                    await stream_repeating(channel, step["invalid"], repeat_key)
+                    await stream_repeating(channel, step["invalid"], repeat_key, directory=directory)
         else:
             if step["prompt"]:
-                await stream_repeating(channel, step["prompt"], repeat_key)
+                await stream_repeating(channel, step["prompt"], repeat_key, directory=directory)
             directory.mkdir(parents=True, exist_ok=True)
             recorded += 1
-            name = directory / f"call-{int(clock())}-{recorded}"
-            await channel.record(name, step["max_seconds"])
+            recording_id = step.get("recording_id")
+            if not recording_id:
+                name = directory / f"call-{int(clock())}-{recorded}"
+                await channel.record(name, step["max_seconds"])
+                continue
+            name = directory / f"pending-{uuid.uuid4()}"
+            temporary = name.with_suffix(".wav")
+            try:
+                try:
+                    await channel.record(name, step["max_seconds"])
+                except CallEnded:
+                    if temporary.is_file() and temporary.stat().st_size > 44:
+                        os.replace(temporary, directory / f"{recording_id.lower()}.wav")
+                    raise
+                if not temporary.is_file() or temporary.stat().st_size <= 44:
+                    raise RuntimeError("The audience recording is empty or unavailable.")
+                os.replace(temporary, directory / f"{recording_id.lower()}.wav")
+            finally:
+                temporary.unlink(missing_ok=True)
